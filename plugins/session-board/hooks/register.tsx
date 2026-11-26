@@ -44,8 +44,13 @@ import {
 
 const PANE = 'session-board'
 const PANE_TITLE = '会话'
+// 共享快照超过这么久才重新拉取
 const REFRESH_MS = 60_000
-const FIRST_REFRESH_MS = 2_000
+// 每个会话多久看一次共享快照；只读 $.store，不调用会话服务
+const TICK_MS = 15_000
+const FIRST_TICK_MS = 1_000
+// 负责刷新的会话持有租约的时长；过期后由下一个看到快照过期的会话接手
+const LEASE_MS = 45_000
 const RECENT_DAYS = 14
 // list_sessions 的结果受 MCP 输出上限约束（每个会话约 480 字符，约 200 个会超限）。
 // 超限时引擎会把全文写进会话的 tool-results 目录，所以每次只取最近一批，超限再减半重试。
@@ -59,6 +64,12 @@ const NARROW_COLUMNS = 44
 // $.store 的键：各会话最后一次上下文读数；各会话的 get_session 详情
 const MEMO_KEY = 'context-memo'
 const INFO_KEY = 'session-info'
+// $.store 的键：最近一次刷新的结果（各会话共用）、刷新租约、面板是否自动打开
+const SNAPSHOT_KEY = 'snapshot'
+const LEASE_KEY = 'refresh-lease'
+const PANE_OPEN_KEY = 'pane-open'
+// 快照格式变了就换版本号，旧快照直接丢弃
+const SNAPSHOT_VERSION = 1
 // 「工作中」状态点的颜色（Claude 橙）
 const WORKING_COLOR = '#d97757'
 
@@ -155,6 +166,67 @@ async function withSessionInfo(
   return rows.map(row => (kept[row.id] ? { ...row, info: kept[row.id] } : row))
 }
 
+type Snapshot = { version: number; rows: SessionRow[]; fetchedAt: number; note?: string }
+
+function parseSnapshot(value: unknown): Snapshot | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const snap = value as Partial<Snapshot>
+  if (snap.version !== SNAPSHOT_VERSION || !Array.isArray(snap.rows)) return undefined
+  if (typeof snap.fetchedAt !== 'number') return undefined
+  return snap as Snapshot
+}
+
+type Lease = { owner: string; until: number }
+
+function parseLease(value: unknown): Lease | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const lease = value as Partial<Lease>
+  return typeof lease.owner === 'string' && typeof lease.until === 'number'
+    ? { owner: lease.owner, until: lease.until }
+    : undefined
+}
+
+// 本会话在会话服务里的 id（local_…），用来在共享快照里认出「当前」
+let selfId = ''
+
+/** 把共享快照放进本会话的状态；「当前」按本会话的 id 重新标。 */
+async function adopt($: Engine, snap: Snapshot): Promise<void> {
+  const rows = snap.rows.map(row => ({ ...row, isSelf: row.id === selfId }))
+  await update($, sessionsAtom, () => sortRows(rows))
+  await update($, metaAtom, () => ({ fetchedAt: snap.fetchedAt, note: snap.note }))
+}
+
+/**
+ * 每个会话定时调用：快照还新就直接用；过期了且租约空闲（或本来就归自己）才去刷新，
+ * 这样同一时刻只有一个会话在调用会话服务。
+ */
+async function tick($: Engine): Promise<void> {
+  const now = await $.clock.now()
+  const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
+  if (snap === undefined || now - snap.fetchedAt >= REFRESH_MS) {
+    const lease = parseLease(await $.store.get(LEASE_KEY))
+    if (lease === undefined || lease.until <= now || lease.owner === selfId) {
+      await $.store.set(LEASE_KEY, { owner: selfId, until: now + LEASE_MS })
+      await refresh($)
+      return
+    }
+  }
+  if (snap !== undefined && snap.fetchedAt > (await read($, metaAtom)).fetchedAt) {
+    await adopt($, snap)
+  }
+}
+
+/** 会话启动时：先认出自己、摆上共享快照（立即有内容），再按用户上次的选择决定是否打开面板。 */
+async function start($: Engine): Promise<void> {
+  const self = toRow(await callService($, TOOL_GET, { session_id: 'self' }).catch(() => undefined), true)
+  selfId = self?.id ?? ''
+  const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
+  if (snap !== undefined) await adopt($, snap)
+  if ((await $.store.get(PANE_OPEN_KEY)) !== false) {
+    await $.ui.open({ id: PANE, title: PANE_TITLE })
+  }
+}
+
 let isRefreshing = false
 
 async function refresh($: Engine): Promise<void> {
@@ -188,11 +260,16 @@ async function refresh($: Engine): Promise<void> {
     await $.store.set(MEMO_KEY, applied.memo)
 
     const isCut = active.isCut || all.isCut
-    await update($, sessionsAtom, () => sortRows(applied.rows))
-    await update($, metaAtom, () => ({
+    if (self) selfId = self.id
+    const snap: Snapshot = {
+      version: SNAPSHOT_VERSION,
+      // 「当前」因会话而异，不写进共享快照
+      rows: applied.rows.map(row => ({ ...row, isSelf: false })),
       fetchedAt: now,
       note: isCut ? `会话较多，只取了最近 ${LIST_LIMITS[0]} 个` : undefined,
-    }))
+    }
+    await $.store.set(SNAPSHOT_KEY, snap)
+    await adopt($, snap)
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
     await update($, metaAtom, meta => ({ ...meta, error }))
@@ -254,18 +331,25 @@ export const register: Register = on => {
       name: 'sessions',
       description: '打开会话面板',
     })
-    void $.ui.open({ id: PANE, title: PANE_TITLE })
-    $.clock.after(FIRST_REFRESH_MS, () => void refresh($))
-    $.clock.every(REFRESH_MS, () => void refresh($))
+    void start($)
+    $.clock.after(FIRST_TICK_MS, () => void tick($))
+    $.clock.every(TICK_MS, () => void tick($))
 
     return next(e)
   })
 
   on('command.run', { command: 'sessions' }, async $ => {
+    await $.store.set(PANE_OPEN_KEY, true)
     await $.ui.open({ id: PANE, title: PANE_TITLE })
-    void refresh($)
+    void tick($)
 
     return { text: '会话面板已打开。' }
+  })
+
+  // 用户手动关掉面板后，之后启动的会话不再自动打开；/sessions 重新打开
+  on('ui.close', async ($, e, next) => {
+    if (e.id === PANE && e.origin.kind === 'person') await $.store.set(PANE_OPEN_KEY, false)
+    return next(e)
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

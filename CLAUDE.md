@@ -24,6 +24,7 @@ claude plugin validate .
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
 - 终端的元素表里有 `Svg` 这个键，但不绘制任何东西：判断能不能画 SVG 要看 `e.surface !== 'terminal'`，不能用 `'Svg' in table`。
 - `mock.store(on)` 自己注册了 `store.get` / `store.set`，测试里再 `on('store.set')` 会报「registered twice」。要读回写入的内容，自己用这两个事件实现一个内存 store。
+- **插件在每个会话里各跑一份**：`$.state` 和模块变量都只属于本会话，切到另一个会话就是另一份从头开始的实例。要「全局」的数据就写进 `$.store`（session-board 用共享快照 + 刷新租约，只让一个会话调用会话服务）。快照里不要存因会话而异的字段（例如「当前会话」），读出来时再按本会话补上。
 - **没有模态弹框**：`$.ui.ask` 只能提问，再 `$.ui.open` 一个面板会变成同一侧栏里的另一个标签页。浮出的卡片用「带 key 的行 Box + 里面一个 `position="absolute"`、`display="none"`、`hover={{ display: 'flex' }}` 的 Box」；悬停时没有事件，卡片要用的数据得提前取好。
 - **跳到任意会话**：app 的 `open_session_in` 只接受本会话和它启动的子会话。插件里用 `$.process.run(['open', link])` 打开 `list_sessions` 给的 `claude://claude.ai/epitaxy/<id>` 深链接，macOS 上实测可用。
 - Box 的 `width` 只接受整数或整数百分比（`"33%"`），`"33.33%"` 会让整棵树被拒；没有 `flexBasis`。可收缩的行要加 `minWidth={0}`，否则长文字会把右侧内容挤出面板。

@@ -1,5 +1,6 @@
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 
 import { contextBarSvg } from '../hooks/board'
 import { shortModel, stackedBarSvg } from '../hooks/detail'
@@ -177,8 +178,10 @@ function memoryStore(on: On, initial: Record<string, unknown> = {}): Record<stri
   return store
 }
 
-function mockService(on: On, calls: Call[], setup: Setup = {}): Record<string, unknown> {
-  mock.clock(on, { now: NOW })
+type Mocked = { store: Record<string, unknown>; clock: ReturnType<typeof mock.clock> }
+
+function mockService(on: On, calls: Call[], setup: Setup = {}): Mocked {
+  const clock = mock.clock(on, { now: NOW })
   const store = memoryStore(on, setup.store)
   on('mcp.call', (_, e) => {
     calls.push({ tool: e.tool, args: e.args })
@@ -191,7 +194,7 @@ function mockService(on: On, calls: Call[], setup: Setup = {}): Record<string, u
     return { value: { content: [{ type: 'text', text }], isError: false } } as never
   })
   on('ui.toast', () => ({ value: undefined }) as never)
-  return store
+  return { store, clock }
 }
 
 const texts = async (ui: { findAll: (q: object) => Promise<{ text: string }[]> }) =>
@@ -324,7 +327,7 @@ test('打不开会话时复制链接并提示', async ($, on) => {
 
 test('停止的会话只在缓存里没有时补查详情', async ($, on) => {
   const calls: Call[] = []
-  const store = mockService(on, calls)
+  const { store } = mockService(on, calls)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
@@ -480,7 +483,7 @@ test('窄面板隐藏项目、分支和 PR，只留模型、强度和百分比',
 })
 
 test('读不到新值的会话沿用上次读数，并记进 store', async ($, on) => {
-  const store = mockService(on, [], {
+  const { store } = mockService(on, [], {
     store: {
       'context-memo': {
         local_idle: {
@@ -573,4 +576,79 @@ test('模型名缩写', () => {
   expect(shortModel('us.anthropic.claude-fable-5-2-v1:0')).toBe('Fable 5.2')
   expect(shortModel('gpt-x')).toBe('gpt-x')
   expect(shortModel(undefined)).toBeUndefined()
+})
+
+/** 启动一个会话：注册命令、打开面板都由测试应答，记下打开了哪些面板。 */
+async function startSession($: Parameters<TestBody>[0], on: On): Promise<string[]> {
+  const opened: string[] = []
+  on('command.register', () => ({ value: { command: 'sessions' } }) as never)
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } } as never
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  return opened
+}
+
+/** 另一个会话刷新后留下的共享快照。 */
+const snapshot = (fetchedAt: number) => ({
+  version: 1,
+  fetchedAt,
+  rows: [
+    { id: 'local_self', title: '本会话', cwd: '/w', isArchived: false, isRunning: true, isSelf: false, lastActivityAt: ago(0) },
+    { id: 'local_busy', title: '快照里的会话', cwd: '/w/x', isArchived: false, isRunning: true, isSelf: true, lastActivityAt: ago(1) },
+  ],
+})
+
+test('会话启动时直接摆出共享快照；快照还新时不调用会话列表', async ($, on) => {
+  const calls: Call[] = []
+  const { clock } = mockService(on, calls, { store: { snapshot: snapshot(NOW - 10_000) } })
+  const opened = await startSession($, on)
+  await clock.settle()
+
+  expect(opened).toEqual(['session-board'])
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await texts(ui)).toContain('快照里的会话')
+  // 「当前」按本会话的 id 重新标：快照里标的是写快照的那个会话
+  expect(await texts(ui)).toContain('当前')
+  const selfRow = (await ui.find({ key: 'row:local_self' }))?.text ?? ''
+  expect(selfRow).toContain('当前')
+  const busyRow = (await ui.find({ key: 'row:local_busy' }))?.text ?? ''
+  expect(busyRow.split('状态')[0]).not.toContain('当前')
+
+  await clock.advance(1_000)
+  expect(calls.filter(c => c.tool === 'list_sessions')).toEqual([])
+  await ui.unmount()
+})
+
+test('快照过期而租约在别的会话手里时不刷新，租约过期后接手', async ($, on) => {
+  const calls: Call[] = []
+  const { clock, store } = mockService(on, calls, {
+    store: {
+      snapshot: snapshot(NOW - 120_000),
+      'refresh-lease': { owner: 'local_other', until: NOW + 20_000 },
+    },
+  })
+  await startSession($, on)
+  await clock.advance(1_000)
+  expect(calls.filter(c => c.tool === 'list_sessions')).toEqual([])
+
+  // 下一次看快照时租约已过期：本会话接手刷新，并写回快照和租约
+  await clock.advance(15_000)
+  expect(calls.filter(c => c.tool === 'list_sessions').length).toBe(0)
+  await clock.advance(15_000)
+  expect(calls.filter(c => c.tool === 'list_sessions').length).toBe(2)
+  expect((store['refresh-lease'] as { owner: string }).owner).toBe('local_self')
+  const written = store.snapshot as { fetchedAt: number; rows: { id: string; isSelf: boolean }[] }
+  // 定时器从会话启动时算起：第 30 秒那次检查时租约已过期
+  expect(written.fetchedAt).toBe(NOW + 30_000)
+  expect(written.rows.some(r => r.isSelf)).toBe(false)
+})
+
+test('用户关掉过面板后，新会话不再自动打开', async ($, on) => {
+  const { clock } = mockService(on, [], { store: { 'pane-open': false, snapshot: snapshot(NOW) } })
+  const opened = await startSession($, on)
+  await clock.settle()
+  expect(opened).toEqual([])
 })
