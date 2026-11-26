@@ -24,7 +24,7 @@ claude plugin validate .
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
 - 终端的元素表里有 `Svg` 这个键，但不绘制任何东西：判断能不能画 SVG 要看 `e.surface !== 'terminal'`，不能用 `'Svg' in table`。
 - `mock.store(on)` 自己注册了 `store.get` / `store.set`，测试里再 `on('store.set')` 会报「registered twice」。要读回写入的内容，自己用这两个事件实现一个内存 store。
-- `$.store` 跨会话共享（同一个插件），适合放各会话都要用的数据，例如上次的上下文读数；`$.state` 只属于当前会话。
+- `$.store` 在会话之间保留（类型文档写明），适合放上次的上下文读数这类数据；`$.state` 只属于当前会话。同时运行的几个会话之间，写入能不能马上被对方读到，还没实测。
 
 ## 发布前
 
