@@ -11,7 +11,7 @@ const num = (v: unknown): number | undefined =>
 const bool = (v: unknown): boolean | undefined => (typeof v === 'boolean' ? v : undefined)
 
 /** 最近这么久内有活动、且进程在跑的会话算「工作中」；会话服务不提供「正在执行」的状态。 */
-export const WORKING_WINDOW_MS = 3 * 60_000
+export const WORKING_WINDOW_MS = 10 * 60_000
 
 export function isWorking(row: SessionRow, now: number): boolean {
   if (!row.isRunning || row.isArchived) return false

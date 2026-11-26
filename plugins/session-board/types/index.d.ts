@@ -59,7 +59,8 @@ declare module 'claude-code' {
     'session-board': {
       sessions: Shaped<SessionRow[]>
       meta: Shaped<BoardMeta>
-      tab: 'working' | 'idle' | 'archived' | ''
+      tab: 'active' | 'archived'
+      expanded: string
       archivedShown: number
       idleShown: number
       query: string

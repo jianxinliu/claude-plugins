@@ -81,8 +81,9 @@ const metaAtom = atom(
   { fetchedAt: 0 } as BoardMeta,
   { shape: 'meta-2' },
 )
-// 当前标签；空串表示还没选过，按有没有工作中的会话自动定
-const tabAtom = atom({ plugin: 'session-board', key: 'tab' } as const, '' as Tab | '')
+const tabAtom = atom({ plugin: 'session-board', key: 'tab' } as const, 'active' as Tab)
+// 展开详情的会话；空串表示都收起
+const expandedAtom = atom({ plugin: 'session-board', key: 'expanded' } as const, '')
 const archivedShownAtom = atom(
   { plugin: 'session-board', key: 'archivedShown' } as const,
   LIST_PAGE,
@@ -311,13 +312,7 @@ async function pressUnarchive($: Engine, row: SessionRow): Promise<void> {
 }
 
 const FAST_MODE: Record<string, string> = { on: '开', off: '关', cooldown: '冷却中' }
-// 悬停时行的底色、浮出卡片的底色（取主题里与面板底色一致的那一档，卡片要不透明才能盖住下面的行）
-const HOVER_BG = 'promptBorder'
-const CARD_BG = 'inverseText'
-// 两行样式的行高（标题、项目与用量、用量条），浮出卡片从这之下开始
-const RICH_ROW_LINES = 3
-
-type Tab = 'working' | 'idle' | 'archived'
+type Tab = 'active' | 'archived'
 
 // 标签下的指示线：当前栏是橙色实线，其余是浅灰细线
 const TAB_LINE_ACTIVE =
@@ -363,7 +358,8 @@ export const register: Register = on => {
     const idleShown = await read($, idleShownAtom)
     const query = await read($, queryAtom)
     const isSearching = query.trim() !== ''
-    const chosenTab = await read($, tabAtom)
+    const tab = await read($, tabAtom)
+    const expanded = await read($, expandedAtom)
     const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
 
     const now = meta.fetchedAt
@@ -374,7 +370,6 @@ export const register: Register = on => {
     // 空闲：进程还在但最近没动静的（保持两行样式）在前，进程已停止的在后
     const idle = visible.filter(s => !s.isArchived && !isWorking(s, now))
     const archived = visible.filter(s => s.isArchived)
-    const tab: Tab = chosenTab !== '' ? chosenTab : working.length > 0 ? 'working' : 'idle'
 
     if (e.props.placement === 'widget') {
       const peak = Math.max(0, ...visible.filter(isLive).map(s => s.context?.percentUsed ?? 0))
@@ -440,16 +435,17 @@ export const register: Register = on => {
     const richRow = (s: SessionRow) => {
       const pr = prBadge(s)
       return (
-        <Box key={`row:${s.id}`} flexDirection="column" hover={{ backgroundColor: HOVER_BG }}>
+        <Box key={`row:${s.id}`} flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
             <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
               {statusDot(s)}
               {titleText(s, true)}
             </Box>
-            <Box flexShrink={0}>
+            <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
               <Text size="caption" dimColor>
                 {s.isSelf ? '当前' : formatAgo(s.lastActivityAt, now)}
               </Text>
+              {infoButton(s)}
             </Box>
           </Box>
           <Box flexDirection="row" justifyContent="space-between" gap={1} paddingLeft={2}>
@@ -488,50 +484,56 @@ export const register: Register = on => {
               </Text>
             </Box>
           )}
-          {hoverCard(s, RICH_ROW_LINES)}
+          {expanded === s.id && detailCard(s)}
         </Box>
       )
     }
 
     /** 一行样式：进程已停止的空闲会话、已归档会话。 */
     const compactRow = (s: SessionRow) => (
-      <Box
-        key={`row:${s.id}`}
-        flexDirection="row"
-        justifyContent="space-between"
-        alignItems="center"
-        gap={1}
-        hover={{ backgroundColor: HOVER_BG }}
-      >
-        <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
-          {statusDot(s)}
-          {titleText(s, false)}
-          {!isNarrow && s.info?.model !== undefined && (
-            <Text size="caption" dimColor wrap="truncate-end">
-              {shortModel(s.info.model)}
+      <Box key={`row:${s.id}`} flexDirection="column">
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+            {statusDot(s)}
+            {titleText(s, false)}
+            {!isNarrow && s.info?.model !== undefined && (
+              <Text size="caption" dimColor wrap="truncate-end">
+                {shortModel(s.info.model)}
+              </Text>
+            )}
+          </Box>
+          <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
+            {s.context && (
+              <Text size="caption" tabular color={contextColor(s.context)} dimColor>
+                {s.context.percentUsed}%
+              </Text>
+            )}
+            <Text size="caption" dimColor>
+              {formatAgo(s.lastActivityAt, now)}
             </Text>
-          )}
+            {s.isArchived && (
+              <Button
+                key={`unarchive:${s.id}`}
+                label="↺ 恢复"
+                variant="secondary"
+                onPress={() => pressUnarchive($, s)}
+              />
+            )}
+            {infoButton(s)}
+          </Box>
         </Box>
-        <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
-          {s.context && (
-            <Text size="caption" tabular color={contextColor(s.context)} dimColor>
-              {s.context.percentUsed}%
-            </Text>
-          )}
-          <Text size="caption" dimColor>
-            {formatAgo(s.lastActivityAt, now)}
-          </Text>
-          {s.isArchived && (
-            <Button
-              key={`unarchive:${s.id}`}
-              label="↺ 恢复"
-              variant="secondary"
-              onPress={() => pressUnarchive($, s)}
-            />
-          )}
-        </Box>
-        {hoverCard(s, 1)}
+        {expanded === s.id && detailCard(s)}
       </Box>
+    )
+
+    /** 行右侧的「⋯」：展开或收起该会话的详情。 */
+    const infoButton = (s: SessionRow) => (
+      <Button
+        key={`info:${s.id}`}
+        label={expanded === s.id ? '▴' : '⋯'}
+        plain
+        onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
+      />
     )
 
     const field = (label: string, value: string | undefined) =>
@@ -557,11 +559,8 @@ export const register: Register = on => {
             ? '空闲（进程运行中）'
             : '已停止'
 
-    /**
-     * 鼠标移到会话行上浮出的卡片：绝对定位在行的下方，盖住后面的行而不挤开它们。
-     * 平时 display none，所在行（带 key 的 Box）被悬停时显示；指针移到卡片上仍算在行内。
-     */
-    const hoverCard = (s: SessionRow, rowLines: number) => {
+    /** 点「⋯」后在行下方展开的详情卡片。 */
+    const detailCard = (s: SessionRow) => {
       const info = s.info
       const createdAt = formatDateTime(info?.createdAt)
       const age =
@@ -574,22 +573,15 @@ export const register: Register = on => {
 
       return (
         <Box
-          position="absolute"
-          top={rowLines}
-          left={2}
-          right={0}
-          display="none"
-          hover={{ display: 'flex' }}
+          key={`detail:${s.id}`}
           flexDirection="column"
           gap={1}
+          marginTop={1}
+          marginLeft={2}
           paddingX={1}
           borderStyle="round"
           borderColor="claude"
-          backgroundColor={CARD_BG}
         >
-          <Text size="caption" weight="semibold" wrap="wrap">
-            {s.title}
-          </Text>
           <Box flexDirection="column">
             {field('状态', statusText(s))}
             {field('模型', shortModel(info?.model))}
@@ -668,19 +660,19 @@ export const register: Register = on => {
         />
       )
 
-    const tabs: { id: Tab; label: string; rows: SessionRow[] }[] = [
-      { id: 'working', label: '工作中', rows: working },
-      { id: 'idle', label: '空闲', rows: idle },
-      { id: 'archived', label: '已归档', rows: archived },
+    const active = [...working, ...idle]
+    const tabs: { id: Tab; label: string; count: number }[] = [
+      { id: 'active', label: '活跃', count: active.length },
+      { id: 'archived', label: '已归档', count: archived.length },
     ]
 
-    /** 三栏标签：当前栏标题着色加粗，下面一条橙色指示线。 */
+    /** 两栏标签：当前栏标题着色加粗，下面一条橙色指示线。 */
     const tabHeader = (
       <Box flexDirection="row">
         {tabs.map(t => {
           const isActive = t.id === tab
           return (
-            <Box key={`tab:${t.id}`} flexDirection="column" alignItems="center" flexGrow={1} width="33%">
+            <Box key={`tab:${t.id}`} flexDirection="column" alignItems="center" flexGrow={1} width="50%">
               <Button key={`tab-button:${t.id}`} plain onPress={() => update($, tabAtom, () => t.id)}>
                 <Text
                   size="caption"
@@ -691,7 +683,7 @@ export const register: Register = on => {
                   {t.label}
                 </Text>{' '}
                 <Text size="caption" tabular dimColor>
-                  {t.rows.length}
+                  {t.count}
                 </Text>
               </Button>
               {Svg ? (
@@ -707,19 +699,66 @@ export const register: Register = on => {
       </Box>
     )
 
-    const current = tabs.find(t => t.id === tab)!
-    const shown = tab === 'idle' ? idleShown : tab === 'archived' ? archivedShown : current.rows.length
-    const limit = isSearching ? current.rows.length : shown
-    const rowOf = (s: SessionRow) =>
-      tab === 'archived' ? compactRow(s) : isLive(s) ? richRow(s) : compactRow(s)
-    const emptyText = isSearching
-      ? `${current.label}里没有匹配「${query.trim()}」的会话`
-      : tab === 'working'
-        ? '没有正在工作的会话'
-        : `近 ${RECENT_DAYS} 天没有${current.label}的会话`
+    const sectionTitle = (title: string, count: number, color?: 'claude') => (
+      <Box flexDirection="row" gap={1}>
+        <Text size="caption" weight="semibold" color={color} dimColor={color === undefined}>
+          {title}
+        </Text>
+        <Text size="caption" tabular dimColor>
+          {count}
+        </Text>
+      </Box>
+    )
+
+    const idleRow = (s: SessionRow) => (isLive(s) ? richRow(s) : compactRow(s))
+    const idleLimit = isSearching ? idle.length : idleShown
+    const archivedLimit = isSearching ? archived.length : archivedShown
+    const searchTail = isSearching ? `匹配「${query.trim()}」的` : ''
+
+    const activeBody = (
+      <Box flexDirection="column" gap={1}>
+        {working.length > 0 && (
+          <Box flexDirection="column" gap={1}>
+            {sectionTitle('工作中', working.length, 'claude')}
+            {working.map(richRow)}
+          </Box>
+        )}
+        {idle.length > 0 && (
+          <Box flexDirection="column" gap={1}>
+            {sectionTitle('空闲', idle.length)}
+            {idle.slice(0, idleLimit).map(idleRow)}
+            {!isSearching &&
+              moreButton('more-idle', idle.length, idleShown, () =>
+                update($, idleShownAtom, n => n + LIST_PAGE),
+              )}
+          </Box>
+        )}
+        {meta.fetchedAt > 0 && active.length === 0 && (
+          <Text size="caption" dimColor>
+            近 {RECENT_DAYS} 天没有{searchTail}活跃会话
+          </Text>
+        )}
+      </Box>
+    )
+
+    const archivedBody = (
+      <Box flexDirection="column">
+        {archived.slice(0, archivedLimit).map(compactRow)}
+        {!isSearching &&
+          moreButton('more-archived', archived.length, archivedShown, () =>
+            update($, archivedShownAtom, n => n + LIST_PAGE),
+          )}
+        {meta.fetchedAt > 0 && archived.length === 0 && (
+          <Text size="caption" dimColor>
+            近 {RECENT_DAYS} 天没有{searchTail}已归档会话
+          </Text>
+        )}
+      </Box>
+    )
 
     return (
-      <Box flexDirection="column" gap={1}>
+      // 顶部留一行空隙：没有它，搜索框的边框会被面板顶边裁掉
+      <Box flexDirection="column" gap={1} paddingTop={1}>
         <Box flexDirection="row" gap={1} alignItems="center">
           <Box flexGrow={1} flexShrink={1} minWidth={0}>
             <Input
@@ -750,24 +789,7 @@ export const register: Register = on => {
 
         {tabHeader}
 
-        <Box flexDirection="column" gap={tab === 'archived' ? 0 : 1}>
-          {meta.fetchedAt > 0 && current.rows.length === 0 && (
-            <Text size="caption" dimColor>
-              {emptyText}
-            </Text>
-          )}
-          {current.rows.slice(0, limit).map(rowOf)}
-          {!isSearching &&
-            tab === 'idle' &&
-            moreButton('more-idle', idle.length, idleShown, () =>
-              update($, idleShownAtom, n => n + LIST_PAGE),
-            )}
-          {!isSearching &&
-            tab === 'archived' &&
-            moreButton('more-archived', archived.length, archivedShown, () =>
-              update($, archivedShownAtom, n => n + LIST_PAGE),
-            )}
-        </Box>
+        {tab === 'archived' ? archivedBody : activeBody}
 
         <Text size="caption" dimColor wrap="wrap">
           {meta.fetchedAt ? `${formatClock(meta.fetchedAt)} 更新` : '加载中…'} · 近 {RECENT_DAYS} 天

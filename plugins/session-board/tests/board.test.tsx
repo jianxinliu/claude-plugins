@@ -200,7 +200,7 @@ function mockService(on: On, calls: Call[], setup: Setup = {}): Mocked {
 const texts = async (ui: { findAll: (q: object) => Promise<{ text: string }[]> }) =>
   (await ui.findAll({ type: 'Text' })).map(t => t.text)
 
-test('工作中、空闲、已归档三栏标签；进程在跑的空闲会话保持两行样式', async ($, on) => {
+test('活跃 / 已归档两栏；活跃里工作中在上、空闲在下，进程在跑的空闲会话保持两行样式', async ($, on) => {
   const calls: Call[] = []
   mockService(on, calls)
 
@@ -213,29 +213,26 @@ test('工作中、空闲、已归档三栏标签；进程在跑的空闲会话�
     { include_archived: true, limit: 100 },
   ])
 
-  // 三栏标签，默认在「工作中」
-  expect((await ui.find({ key: 'tab-button:working' }))?.text).toBe('工作中 2')
-  expect((await ui.find({ key: 'tab-button:idle' }))?.text).toBe('空闲 2')
+  // 两栏标签，默认在「活跃」：工作中在上，空闲在下
+  expect((await ui.find({ key: 'tab-button:active' }))?.text).toBe('活跃 4')
   expect((await ui.find({ key: 'tab-button:archived' }))?.text).toBe('已归档 1')
-  expect(await ui.find({ key: 'row:local_self' })).toBeDefined()
-  expect(await ui.find({ key: 'row:local_busy' })).toBeDefined()
-  expect(await ui.find({ key: 'row:local_run' })).toBeUndefined()
+  const idle = await texts(ui)
+  const order = ['工作中', '本会话', '工作中的会话', '空闲', '进程在跑的空闲会话', '已停止的会话']
+  expect(order.map(t => idle.indexOf(t))).toEqual([...order.map(t => idle.indexOf(t))].sort((a, b) => a - b))
+  expect(order.every(t => idle.includes(t))).toBe(true)
 
   // 工作中的状态点是会动的 SVG
   const dots = (await ui.findAll({ type: 'Svg' })).filter(s => s.props.alt === '工作中')
   expect(dots.length).toBe(2)
-  expect(await texts(ui)).toContain('w · Opus 5.5 · 1M · 高')
+  expect(idle).toContain('w · Opus 5.5 · 1M · 高')
 
   // 空闲：进程在跑的保持两行样式（项目 · 模型 · 强度、PR、用量条），已停止的一行
-  await ui.press({ key: 'tab-button:idle' })
-  const idle = await texts(ui)
   expect(idle).toContain('tpa · Opus 5.5 · 1M · 超高')
   expect(idle).toContain('PR #97 进行中')
   expect(idle).toContain('85% · 850k')
   expect(idle).toContain('Sonnet 5.5')
   expect(idle).toContain('1小时')
   expect(await ui.find({ key: 'row:local_idle' })).toBeDefined()
-  expect(await ui.find({ key: 'row:local_self' })).toBeUndefined()
 
   // 空闲会话不取用量
   const usageIds = calls.filter(c => c.tool === 'get_usage').map(c => c.args.session_id)
@@ -243,23 +240,27 @@ test('工作中、空闲、已归档三栏标签；进程在跑的空闲会话�
 
   // 两周前的会话不显示
   expect(idle.some(t => t.includes('三周前'))).toBe(false)
+  expect(await ui.find({ key: 'row:local_old' })).toBeUndefined()
   await ui.press({ key: 'tab-button:archived' })
   expect(await ui.find({ key: 'row:local_old' })).toBeDefined()
+  expect(await ui.find({ key: 'row:local_self' })).toBeUndefined()
   expect(await ui.find({ key: 'row:local_ancient' })).toBeUndefined()
   await ui.unmount()
 })
 
-test('悬停卡片里有会话详情和上下文构成', async ($, on) => {
+test('点「⋯」在行下方展开详情和上下文构成，再点收起', async ($, on) => {
   mockService(on, [])
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
-  await ui.press({ key: 'tab-button:idle' })
 
-  const row = await ui.find({ key: 'row:local_run' })
-  expect(row).toBeDefined()
+  expect(await ui.find({ key: 'detail:local_run' })).toBeUndefined()
+  expect((await ui.find({ key: 'info:local_run' }))?.text).toBe('⋯')
+  await ui.press({ key: 'info:local_run' })
+  expect(await ui.find({ key: 'detail:local_run' })).toBeDefined()
+  expect((await ui.find({ key: 'info:local_run' }))?.text).toBe('▴')
+
   const all = await texts(ui)
-  // 卡片平时隐藏，但已经画在树里，悬停时由界面显示
   expect(all).toContain('空闲（进程运行中）')
   expect(all).toContain('超高')
   expect(all.some(t => /^\d{2}-\d{2} \d{2}:\d{2} · 5小时前$/.test(t))).toBe(true)
@@ -277,11 +278,15 @@ test('悬停卡片里有会话详情和上下文构成', async ($, on) => {
 
   expect(await ui.find({ key: 'copy:local_run' })).toBeDefined()
 
-  // 本会话卡片里有权限模式和快速模式
-  await ui.press({ key: 'tab-button:working' })
-  const working = await texts(ui)
-  expect(working).toContain('bypassPermissions')
-  expect(working).toContain('关')
+  // 一次只展开一个：展开本会话时收起前一个；本会话卡片里有权限模式和快速模式
+  await ui.press({ key: 'info:local_self' })
+  expect(await ui.find({ key: 'detail:local_run' })).toBeUndefined()
+  const self = await texts(ui)
+  expect(self).toContain('bypassPermissions')
+  expect(self).toContain('关')
+
+  await ui.press({ key: 'info:local_self' })
+  expect(await ui.find({ key: 'detail:local_self' })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -295,7 +300,6 @@ test('点标题用 open 打开会话链接', async ($, on) => {
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
-  await ui.press({ key: 'tab-button:idle' })
   await ui.press({ key: 'open:local_run' })
   // 列表里没给 link 的会话按 id 拼出链接
   await ui.press({ key: 'open:local_idle' })
@@ -318,7 +322,6 @@ test('打不开会话时复制链接并提示', async ($, on) => {
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
-  await ui.press({ key: 'tab-button:idle' })
   await ui.press({ key: 'open:local_run' })
 
   expect(copied).toEqual(['claude://claude.ai/epitaxy/local_run'])
@@ -353,17 +356,16 @@ test('只有已归档会话有恢复按钮，点一次即恢复，没有归档�
     await ui.press({ key: 'refresh' })
     // 终端画不出 Svg：状态点是文字，用量条退回 Progress
     if (surface === 'terminal') {
-      await ui.press({ key: 'tab-button:idle' })
-      expect(await ui.findAll({ type: 'Svg' })).toEqual([])
+          expect(await ui.findAll({ type: 'Svg' })).toEqual([])
       expect((await texts(ui)).some(t => /85% · 850k \/ 1M/.test(t))).toBe(true)
     }
 
     // 三栏里除了打开、复制、切栏、刷新，只有已归档的恢复按钮
-    for (const tab of ['working', 'idle', 'archived'] as const) {
+    for (const tab of ['active', 'archived'] as const) {
       await ui.press({ key: `tab-button:${tab}` })
       const keys = (await ui.findAll({ type: 'Button' }))
         .map(b => b.key ?? '')
-        .filter(key => !/^(open:|copy:|tab-button:)/.test(key))
+        .filter(key => !/^(open:|copy:|info:|tab-button:)/.test(key))
       expect(keys.sort()).toEqual(tab === 'archived' ? ['refresh', 'unarchive:local_old'] : ['refresh'])
     }
     await ui.unmount()
@@ -431,7 +433,6 @@ test('搜索按标题、项目、分支、PR 过滤，清除后恢复', async ($
   await ui.press({ key: 'refresh' })
 
   await ui.input({ key: 'search', text: 'TPA', kind: 'change' })
-  await ui.press({ key: 'tab-button:idle' })
   expect(await ui.find({ key: 'row:local_run' })).toBeDefined()
   expect(await ui.find({ key: 'row:local_self' })).toBeUndefined()
 
@@ -443,17 +444,17 @@ test('搜索按标题、项目、分支、PR 过滤，清除后恢复', async ($
   // 各栏的数量跟着搜索变
   await ui.input({ key: 'search', text: '/w/old', kind: 'change' })
   expect((await ui.find({ key: 'tab-button:archived' }))?.text).toBe('已归档 1')
-  expect((await ui.find({ key: 'tab-button:idle' }))?.text).toBe('空闲 0')
+  expect((await ui.find({ key: 'tab-button:active' }))?.text).toBe('活跃 0')
   await ui.press({ key: 'tab-button:archived' })
   expect(await ui.find({ key: 'row:local_old' })).toBeDefined()
 
   // 两周前的会话搜不到
   await ui.input({ key: 'search', text: '三周前', kind: 'change' })
-  expect(await ui.find({ type: 'Text', text: /已归档里没有匹配「三周前」的会话/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /近 14 天没有匹配「三周前」的已归档会话/ })).toBeDefined()
 
   await ui.press({ key: 'clear-search' })
   expect(await ui.find({ key: 'clear-search' })).toBeUndefined()
-  expect((await ui.find({ key: 'tab-button:idle' }))?.text).toBe('空闲 2')
+  expect((await ui.find({ key: 'tab-button:active' }))?.text).toBe('活跃 4')
   expect(await ui.find({ key: 'row:local_old' })).toBeDefined()
   await ui.unmount()
 })
@@ -468,8 +469,6 @@ test('窄面板隐藏项目、分支和 PR，只留模型、强度和百分比',
   })
   await ui.press({ key: 'refresh' })
 
-  await ui.press({ key: 'tab-button:idle' })
-  // 行里只看第一行和第二行（悬停卡片也在树里，单独看行的直接内容）
   const row = await ui.find({ key: 'row:local_run' })
   const rowText = row?.text ?? ''
   expect(rowText).toContain('Opus 5.5 · 1M · 超高')
@@ -501,7 +500,6 @@ test('读不到新值的会话沿用上次读数，并记进 store', async ($, o
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
-  await ui.press({ key: 'tab-button:idle' })
 
   expect(await texts(ui)).toContain('40%')
 
@@ -531,7 +529,6 @@ test('运行中但这次没取到用量时，显示变淡的上次读数', async
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
-  await ui.press({ key: 'tab-button:idle' })
 
   const bar = (await ui.findAll({ type: 'Svg' })).find(s =>
     String(s.props.alt).startsWith('上下文 60%'),
