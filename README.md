@@ -21,7 +21,7 @@ claude plugin install session-board@claude-desktop-plugins --scope user
 claude plugin update session-board@claude-desktop-plugins --scope user
 ```
 
-再在各会话里执行 `/reload-plugins`，或重开会话。
+然后退出并重新打开 Claude 桌面 app。`/reload-plugins` 不会切到新版本的缓存，实测无效。
 
 ## 新增插件
 

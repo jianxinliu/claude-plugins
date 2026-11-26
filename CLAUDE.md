@@ -19,7 +19,8 @@ claude plugin validate .
 - **MCP 工具结果有输出上限**：`$.mcp.call` 和 `$.tool.call` 都受约束，直连并不能跳过。超限时只返回一段 `exceeds maximum allowed tokens` 提示，并把全文写进**调用方会话**的 `~/.claude/projects/<项目>/<会话>/tool-results/` 目录。插件定时调用时，每次刷新都会写一份。
   - `ccd_session_mgmt.list_sessions` 每个会话约 480 字符，约 200 个就超限（实测 427 个、20 万字符时超限）。它没有分页参数，只能靠 `limit` 取最近一批。
 - **搬走或删掉开发中的 mod 目录，并不会卸载已加载的模块**，它的 `$.clock.every` 定时器会继续跑。要停掉它，在原路径放一个同名、`register` 为空的空壳，让引擎重新加载一次。
-- **已安装插件跑的是安装时复制的缓存，不是仓库目录**（2026-11-26 实测）：`claude plugin list` 显示「Read from: 仓库目录」，但 `~/.claude/plugins/installed_plugins.json` 里记着安装时的版本和 `installPath`（`~/.claude/plugins/cache/<marketplace>/<插件>/<版本>/`）。改了 `plugin.json` 的版本号后，记录还是旧版本，会话照样加载旧缓存，`/reload-plugins` 也没用。**每次发版（改版本号）之后执行 `claude plugin update <插件>@claude-desktop-plugins --scope user`**，再在各会话里 `/reload-plugins` 或重开会话。哪些进程在用哪份缓存，看缓存目录下的 `.in_use/<pid>`。
+- **已安装插件跑的是安装时复制的缓存，不是仓库目录**（2026-11-26 实测）：`claude plugin list` 显示「Read from: 仓库目录」，但 `~/.claude/plugins/installed_plugins.json` 里记着安装时的版本和 `installPath`（`~/.claude/plugins/cache/<marketplace>/<插件>/<版本>/`）。改了 `plugin.json` 的版本号后，记录还是旧版本，会话照样加载旧缓存，`/reload-plugins` 也没用。**每次发版（改版本号）之后执行 `claude plugin update <插件>@claude-desktop-plugins --scope user`**，然后**重启会话进程**：`/reload-plugins` 不会切到新的缓存目录（2026-11-26 实测，reload 后进程仍记在旧版本的 `.in_use` 下）。桌面端要退出再打开 app。哪些进程在用哪份缓存，看缓存目录下的 `.in_use/<pid>`。
+- **`$.store` 按插件来源分开存**：文件在 `~/.claude/plugins/store/<插件>_<来源>-<哈希>.json`。开发版（dev-mods，来源 `inline`）和正式安装版各有一份，互相看不到。要验证某个版本是否真的在跑，看它的存储文件里有没有新版才写的键。
 - 测试里 `$.ui.mount` 之间会保留 `$.state`（同一个 `test` 内），按「当前是否已展开」决定要不要点开关，别默认它是初始状态。
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
 - 终端的元素表里有 `Svg` 这个键，但不绘制任何东西：判断能不能画 SVG 要看 `e.surface !== 'terminal'`，不能用 `'Svg' in table`。
