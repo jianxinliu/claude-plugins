@@ -1,5 +1,11 @@
 {
-  "name": "session-board",
+  "name": "claude-desktop-plugins",
   "owner": { "name": "local" },
-  "plugins": [{ "name": "session-board", "source": "./" }]
+  "plugins": [
+    {
+      "name": "session-board",
+      "source": "./plugins/session-board",
+      "description": "侧边栏会话面板：近两周会话、上下文用量、已归档可恢复"
+    }
+  ]
 }

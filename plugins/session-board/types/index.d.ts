@@ -23,7 +23,7 @@ export type SessionRow = {
 export type BoardMeta = {
   fetchedAt: number
   error?: string
-  // 退回限量读取时的说明
+  // 近两周的会话超过一批时的提示
   note?: string
 }
 

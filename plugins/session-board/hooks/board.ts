@@ -16,25 +16,15 @@ const str = (v: unknown): string | undefined =>
 const num = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined
 
-/**
- * 把工具结果统一成 JSON 值。来源有两种：`$.mcp.call` 的 `content` 块，
- * 或 `$.tool.call` 的 `text`（core 拼好的模型可读文本）/ `result`。
- */
-export function payloadOf(call: {
-  text?: unknown
-  result?: unknown
-  content?: unknown
-}): unknown {
-  const blocks = Array.isArray(call.content) ? call.content : Array.isArray(call.result) ? call.result : undefined
-  const raw =
-    (blocks
-      ? blocks.map(block => (isRec(block) ? (str(block.text) ?? '') : '')).join('')
-      : undefined) ??
-    str(call.text) ??
-    str(call.result)
-  if (raw === undefined) return call.result
+/** 会话服务的结果超出 MCP 输出上限：引擎只回一段提示，并把全文写进会话的 tool-results 目录。 */
+export class OversizeError extends Error {}
+
+/** 把 MCP 的 `content` 文本块拼起来解析成 JSON。 */
+export function payloadOf(content: unknown): unknown {
+  const blocks = Array.isArray(content) ? content : []
+  const raw = blocks.map(block => (isRec(block) ? (str(block.text) ?? '') : '')).join('')
   if (/exceeds maximum allowed tokens/.test(raw)) {
-    throw new Error(`结果超出工具输出上限：${raw.slice(0, 120)}`)
+    throw new OversizeError(`结果超出输出上限：${raw.slice(0, 120)}`)
   }
   try {
     return JSON.parse(raw)
@@ -95,6 +85,37 @@ export function sortRows(rows: readonly SessionRow[]): SessionRow[] {
   )
 }
 
+const DAY_MS = 86_400_000
+
+/** 当前会话和运行中的会话总是显示；其余按最近活动是否在 `days` 天内。 */
+export function isRecent(row: SessionRow, now: number, days: number): boolean {
+  if (row.isSelf || (row.isRunning && !row.isArchived)) return true
+  const at = row.lastActivityAt === undefined ? NaN : Date.parse(row.lastActivityAt)
+  return !Number.isNaN(at) && now - at <= days * DAY_MS
+}
+
+/** 合并多次列表结果，同一会话以先出现的为准。 */
+export function mergeRows(...lists: readonly SessionRow[][]): SessionRow[] {
+  const seen = new Map<string, SessionRow>()
+  for (const row of lists.flat()) if (!seen.has(row.id)) seen.set(row.id, row)
+  return [...seen.values()]
+}
+
+const PR_STATES: Record<string, { label: string; color: 'merged' | 'success' | 'inactive' }> = {
+  MERGED: { label: '已合并', color: 'merged' },
+  OPEN: { label: '进行中', color: 'success' },
+  CLOSED: { label: '已关闭', color: 'inactive' },
+}
+
+export function prBadge(row: SessionRow): { text: string; color: 'merged' | 'success' | 'inactive' } | undefined {
+  if (row.prNumber === undefined) return undefined
+  const state = row.prState === undefined ? undefined : PR_STATES[row.prState]
+  return {
+    text: `PR #${row.prNumber}${state ? ` ${state.label}` : row.prState ? ` ${row.prState}` : ''}`,
+    color: state?.color ?? 'inactive',
+  }
+}
+
 export function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${+(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${Math.round(n / 1_000)}k`
@@ -116,7 +137,7 @@ export function formatAgo(iso: string | undefined, now: number): string {
 export function formatClock(ms: number): string {
   const d = new Date(ms)
   const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 export function baseName(path: string): string {
