@@ -13,7 +13,15 @@ claude plugin marketplace add ~/workspace/claude-desktop-plugins
 claude plugin install session-board@claude-desktop-plugins --scope user
 ```
 
-插件直接从本目录读取：改完代码后在会话里执行 `/reload-plugins`（或新开会话）即可生效，不用重装。
+## 发布新版本
+
+安装时会把插件复制一份到 `~/.claude/plugins/cache/`，会话加载的是这份副本。改完代码、提升 `plugin.json` 的版本号后：
+
+```bash
+claude plugin update session-board@claude-desktop-plugins --scope user
+```
+
+再在各会话里执行 `/reload-plugins`，或重开会话。
 
 ## 新增插件
 

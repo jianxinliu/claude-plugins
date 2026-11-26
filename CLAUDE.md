@@ -19,7 +19,7 @@ claude plugin validate .
 - **MCP 工具结果有输出上限**：`$.mcp.call` 和 `$.tool.call` 都受约束，直连并不能跳过。超限时只返回一段 `exceeds maximum allowed tokens` 提示，并把全文写进**调用方会话**的 `~/.claude/projects/<项目>/<会话>/tool-results/` 目录。插件定时调用时，每次刷新都会写一份。
   - `ccd_session_mgmt.list_sessions` 每个会话约 480 字符，约 200 个就超限（实测 427 个、20 万字符时超限）。它没有分页参数，只能靠 `limit` 取最近一批。
 - **搬走或删掉开发中的 mod 目录，并不会卸载已加载的模块**，它的 `$.clock.every` 定时器会继续跑。要停掉它，在原路径放一个同名、`register` 为空的空壳，让引擎重新加载一次。
-- **已安装插件的改动不会自动生效**：它从 marketplace 目录读取，但已经打开的会话需要执行 `/reload-plugins`。源目录搬走或改名后，旧会话里加载的还是旧模块。
+- **已安装插件跑的是安装时复制的缓存，不是仓库目录**（2026-11-26 实测）：`claude plugin list` 显示「Read from: 仓库目录」，但 `~/.claude/plugins/installed_plugins.json` 里记着安装时的版本和 `installPath`（`~/.claude/plugins/cache/<marketplace>/<插件>/<版本>/`）。改了 `plugin.json` 的版本号后，记录还是旧版本，会话照样加载旧缓存，`/reload-plugins` 也没用。**每次发版（改版本号）之后执行 `claude plugin update <插件>@claude-desktop-plugins --scope user`**，再在各会话里 `/reload-plugins` 或重开会话。哪些进程在用哪份缓存，看缓存目录下的 `.in_use/<pid>`。
 - 测试里 `$.ui.mount` 之间会保留 `$.state`（同一个 `test` 内），按「当前是否已展开」决定要不要点开关，别默认它是初始状态。
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
 - 终端的元素表里有 `Svg` 这个键，但不绘制任何东西：判断能不能画 SVG 要看 `e.surface !== 'terminal'`，不能用 `'Svg' in table`。
