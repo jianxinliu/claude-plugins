@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
 import type { BoardMeta, ContextUsage, SessionRow } from '../types'
 import {
@@ -27,6 +27,20 @@ import {
   sortRows,
   toRow,
 } from './board'
+import {
+  categoryColor,
+  categoryLabel,
+  effortLabel,
+  formatDateTime,
+  formatDuration,
+  isWorking,
+  parseCategories,
+  parseInfo,
+  parseInfoCache,
+  pulseDotSvg,
+  shortModel,
+  stackedBarSvg,
+} from './detail'
 
 const PANE = 'session-board'
 const PANE_TITLE = '会话'
@@ -36,25 +50,28 @@ const RECENT_DAYS = 14
 // list_sessions 的结果受 MCP 输出上限约束（每个会话约 480 字符，约 200 个会超限）。
 // 超限时引擎会把全文写进会话的 tool-results 目录，所以每次只取最近一批，超限再减半重试。
 const LIST_LIMITS = [100, 50] as const
-// 空闲、已归档每次展开的条数
-const LIST_PAGE = 8
-// 面板窄于这个列数时只显示标题，隐藏项目和分支
+// 停止的会话每次刷新最多补查这么多个的详情，避免首次打开时一下发上百个请求
+const INFO_BATCH = 15
+// 空闲、已归档每次显示的条数
+const LIST_PAGE = 20
+// 面板窄于这个列数时隐藏项目、分支和 PR
 const NARROW_COLUMNS = 44
-// $.store 里记各会话最后一次上下文读数的键
+// $.store 的键：各会话最后一次上下文读数；各会话的 get_session 详情
 const MEMO_KEY = 'context-memo'
+const INFO_KEY = 'session-info'
+// 「工作中」状态点的颜色（Claude 橙）
+const WORKING_COLOR = '#d97757'
 
 const sessionsAtom = atom({ plugin: 'session-board', key: 'sessions' } as const, [], {
-  shape: 'sessions-1',
+  shape: 'sessions-4',
 })
 const metaAtom = atom(
   { plugin: 'session-board', key: 'meta' } as const,
   { fetchedAt: 0 } as BoardMeta,
   { shape: 'meta-2' },
 )
-const archivedOpenAtom = atom(
-  { plugin: 'session-board', key: 'archivedOpen' } as const,
-  false,
-)
+// 当前标签；空串表示还没选过，按有没有工作中的会话自动定
+const tabAtom = atom({ plugin: 'session-board', key: 'tab' } as const, '' as Tab | '')
 const archivedShownAtom = atom(
   { plugin: 'session-board', key: 'archivedShown' } as const,
   LIST_PAGE,
@@ -79,6 +96,9 @@ async function callService(
   return payloadOf(result.content)
 }
 
+const sessionArg = (row: SessionRow) => ({ session_id: row.isSelf ? 'self' : row.id })
+const isLive = (row: SessionRow) => row.isRunning && !row.isArchived
+
 type Listed = { rows: SessionRow[]; isCut: boolean }
 
 /** 取最近一批会话；`isCut` 表示两周内的会话可能不止这些。 */
@@ -100,6 +120,41 @@ async function listRecent($: Engine, includeArchived: boolean, now: number): Pro
   throw oversize
 }
 
+/**
+ * 补上 get_session 的详情（模型、强度、创建时间等）：运行中的每次都查，
+ * 其余缓存里没有的分批补查。悬停卡片拿不到事件，所以要提前取好。
+ */
+async function withSessionInfo(
+  $: Engine,
+  rows: readonly SessionRow[],
+  selfPayload: unknown,
+  now: number,
+): Promise<SessionRow[]> {
+  const cache = parseInfoCache(await $.store.get(INFO_KEY))
+  const selfInfo = parseInfo(selfPayload)
+  const self = rows.find(r => r.isSelf)
+  if (self && selfInfo) cache[self.id] = selfInfo
+
+  const recent = rows.filter(r => !r.isSelf && isRecent(r, now, RECENT_DAYS))
+  const targets = [
+    ...recent.filter(isLive),
+    ...recent.filter(r => !isLive(r) && cache[r.id] === undefined).slice(0, INFO_BATCH),
+  ]
+  await Promise.all(
+    targets.map(async row => {
+      const info = await callService($, TOOL_GET, sessionArg(row))
+        .then(parseInfo)
+        .catch(() => undefined)
+      if (info) cache[row.id] = info
+    }),
+  )
+
+  const kept: typeof cache = {}
+  for (const row of rows) if (cache[row.id]) kept[row.id] = cache[row.id]!
+  await $.store.set(INFO_KEY, kept)
+  return rows.map(row => (kept[row.id] ? { ...row, info: kept[row.id] } : row))
+}
+
 let isRefreshing = false
 
 async function refresh($: Engine): Promise<void> {
@@ -111,19 +166,19 @@ async function refresh($: Engine): Promise<void> {
     const active = await listRecent($, false, now)
     const all = await listRecent($, true, now)
     // list_sessions 不含当前会话，单独补上
-    const self = await callService($, TOOL_GET, { session_id: 'self' })
-      .then(payload => toRow(payload, true))
-      .catch(() => undefined)
-    const rows = mergeRows(self ? [self] : [], active.rows, all.rows)
+    const selfPayload = await callService($, TOOL_GET, { session_id: 'self' }).catch(
+      () => undefined,
+    )
+    const self = toRow(selfPayload, true)
+    const listed = mergeRows(self ? [self] : [], active.rows, all.rows)
+    const rows = await withSessionInfo($, listed, selfPayload, now)
 
     const withContext = await Promise.all(
       rows.map(async (row): Promise<SessionRow> => {
-        if (!row.isRunning || row.isArchived) return row
-        const usage = await callService($, TOOL_USAGE, {
-          session_id: row.isSelf ? 'self' : row.id,
-        }).catch(() => undefined)
+        if (!isLive(row)) return row
+        const usage = await callService($, TOOL_USAGE, sessionArg(row)).catch(() => undefined)
         const context = parseContext(usage)
-        return context ? { ...row, context } : row
+        return context ? { ...row, context, categories: parseCategories(usage) } : row
       }),
     )
 
@@ -146,6 +201,26 @@ async function refresh($: Engine): Promise<void> {
   }
 }
 
+/**
+ * 在 app 里切到该会话：用系统的 open 打开它的 claude:// 深链接。
+ * app 的会话工具只能切到本会话启动的子会话，深链接对任意会话都有效。
+ * 打不开时（非 macOS、没有 $.process）把链接复制到剪贴板。
+ */
+async function openSession($: Engine, row: SessionRow, surface: RenderSurface): Promise<void> {
+  const link = row.link ?? `claude://claude.ai/epitaxy/${row.id}`
+  try {
+    const result = await $.process.run(['open', link], { timeoutMs: 10_000 })
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `open 退出码 ${result.exitCode}`)
+    }
+  } catch (err) {
+    await $.ui.copy({ text: link, surface })
+    $.ui.toast(
+      `没能直接打开「${row.title}」（${err instanceof Error ? err.message : String(err)}），已复制会话链接`,
+    )
+  }
+}
+
 async function pressUnarchive($: Engine, row: SessionRow): Promise<void> {
   try {
     await callService($, TOOL_UNARCHIVE, { session_id: row.id })
@@ -157,6 +232,21 @@ async function pressUnarchive($: Engine, row: SessionRow): Promise<void> {
   }
   await refresh($)
 }
+
+const FAST_MODE: Record<string, string> = { on: '开', off: '关', cooldown: '冷却中' }
+// 悬停时行的底色、浮出卡片的底色（取主题里与面板底色一致的那一档，卡片要不透明才能盖住下面的行）
+const HOVER_BG = 'promptBorder'
+const CARD_BG = 'inverseText'
+// 两行样式的行高（标题、项目与用量、用量条），浮出卡片从这之下开始
+const RICH_ROW_LINES = 3
+
+type Tab = 'working' | 'idle' | 'archived'
+
+// 标签下的指示线：当前栏是橙色实线，其余是浅灰细线
+const TAB_LINE_ACTIVE =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="4" viewBox="0 0 1000 4" preserveAspectRatio="none"><rect width="1000" height="4" rx="2" fill="#d97757"/></svg>'
+const TAB_LINE =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="4" viewBox="0 0 1000 4" preserveAspectRatio="none"><rect y="3" width="1000" height="1" fill="#8e8e93" fill-opacity="0.25"/></svg>'
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -181,7 +271,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const table = $.ui.resolve(e)
     const { Box, Text, Button, Progress, Input } = table
-    // 终端画不出 Svg（元素表里有这个键，但不绘制），用量条退回 Progress
+    // 终端画不出 Svg（元素表里有这个键，但不绘制），退回文字和 Progress
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
     const sessions = await read($, sessionsAtom)
     const meta = await read($, metaAtom)
@@ -189,28 +279,48 @@ export const register: Register = on => {
     const idleShown = await read($, idleShownAtom)
     const query = await read($, queryAtom)
     const isSearching = query.trim() !== ''
-    // 搜索时已归档的命中也直接展开
-    const isArchivedOpen = isSearching || (await read($, archivedOpenAtom))
+    const chosenTab = await read($, tabAtom)
     const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
 
     const now = meta.fetchedAt
-    const recent = sessions.filter(s => isRecent(s, now, RECENT_DAYS))
-    const visible = recent.filter(s => matchesQuery(s, query))
-    const running = visible.filter(s => !s.isArchived && s.isRunning)
-    const idle = visible.filter(s => !s.isArchived && !s.isRunning)
+    const visible = sessions
+      .filter(s => isRecent(s, now, RECENT_DAYS))
+      .filter(s => matchesQuery(s, query))
+    const working = visible.filter(s => isWorking(s, now))
+    // 空闲：进程还在但最近没动静的（保持两行样式）在前，进程已停止的在后
+    const idle = visible.filter(s => !s.isArchived && !isWorking(s, now))
     const archived = visible.filter(s => s.isArchived)
+    const tab: Tab = chosenTab !== '' ? chosenTab : working.length > 0 ? 'working' : 'idle'
 
     if (e.props.placement === 'widget') {
-      const peak = Math.max(0, ...running.map(s => s.context?.percentUsed ?? 0))
+      const peak = Math.max(0, ...visible.filter(isLive).map(s => s.context?.percentUsed ?? 0))
       return (
         <Text size="caption">
-          运行 {running.length} · 上下文最高 {peak}%
+          工作中 {working.length} · 上下文最高 {peak}%
         </Text>
       )
     }
 
-    const where = (s: SessionRow) =>
-      isNarrow ? baseName(s.cwd) : [baseName(s.cwd), s.branch].filter(Boolean).join(' · ')
+    /** 点标题在 app 里切到该会话。 */
+    const titleText = (s: SessionRow, isBold: boolean) => (
+      <Button key={`open:${s.id}`} plain onPress={press => openSession($, s, press.surface)}>
+        <Text weight={isBold ? 'semibold' : 'regular'} dimColor={s.isArchived} wrap="truncate-end">
+          {s.title}
+        </Text>
+      </Button>
+    )
+
+    const statusDot = (s: SessionRow) => {
+      if (isWorking(s, now)) {
+        return Svg ? (
+          <Svg source={pulseDotSvg(WORKING_COLOR)} alt="工作中" width={12} height={12} />
+        ) : (
+          <Text color="claude">●</Text>
+        )
+      }
+      if (isLive(s)) return <Text color="success">●</Text>
+      return <Text color={s.isArchived ? 'inactive' : 'subtle'}>○</Text>
+    }
 
     const contextBar = (ctx: ContextUsage, isStale: boolean) => {
       const figures = `${ctx.percentUsed}% · ${formatTokens(ctx.tokensUsed)} / ${formatTokens(ctx.contextWindow)}`
@@ -233,28 +343,35 @@ export const register: Register = on => {
       )
     }
 
-    /** 运行中：标题行、项目与用量行、细用量条。 */
-    const runningRow = (s: SessionRow) => {
+    const modelLine = (s: SessionRow) =>
+      [
+        isNarrow ? undefined : baseName(s.cwd),
+        shortModel(s.info?.model),
+        effortLabel(s.info?.effort),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+
+    /** 两行样式：工作中，以及进程还在的空闲会话。 */
+    const richRow = (s: SessionRow) => {
       const pr = prBadge(s)
       return (
-        <Box key={`row:${s.id}`} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between" gap={1}>
-            <Box flexDirection="row" gap={1} flexShrink={1}>
-              <Text color={s.isSelf ? 'claude' : 'success'}>●</Text>
-              <Text weight="semibold" wrap="truncate-end">
-                {s.title}
-              </Text>
+        <Box key={`row:${s.id}`} flexDirection="column" hover={{ backgroundColor: HOVER_BG }}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+              {statusDot(s)}
+              {titleText(s, true)}
             </Box>
             <Box flexShrink={0}>
               <Text size="caption" dimColor>
-                {formatAgo(s.lastActivityAt, now)}
+                {s.isSelf ? '当前' : formatAgo(s.lastActivityAt, now)}
               </Text>
             </Box>
           </Box>
           <Box flexDirection="row" justifyContent="space-between" gap={1} paddingLeft={2}>
-            <Box flexDirection="row" gap={1} flexShrink={1}>
+            <Box flexDirection="row" gap={1} flexShrink={1} minWidth={0}>
               <Text size="caption" dimColor wrap="truncate-end">
-                {s.isSelf ? `当前 · ${where(s)}` : where(s)}
+                {modelLine(s)}
               </Text>
               {pr && !isNarrow && (
                 <Text size="caption" color={pr.color} wrap="truncate-end">
@@ -278,37 +395,36 @@ export const register: Register = on => {
               </Box>
             )}
           </Box>
-          {s.context && (
+          {s.context ? (
             <Box paddingLeft={2}>{contextBar(s.context, s.isContextStale === true)}</Box>
-          )}
-          {!s.context && (
+          ) : (
             <Box paddingLeft={2}>
               <Text size="caption" dimColor>
                 上下文暂无读数
               </Text>
             </Box>
           )}
+          {hoverCard(s, RICH_ROW_LINES)}
         </Box>
       )
     }
 
-    /** 空闲、已归档：一行。 */
+    /** 一行样式：进程已停止的空闲会话、已归档会话。 */
     const compactRow = (s: SessionRow) => (
       <Box
         key={`row:${s.id}`}
         flexDirection="row"
         justifyContent="space-between"
+        alignItems="center"
         gap={1}
-        hover={{ backgroundColor: 'promptBorder' }}
+        hover={{ backgroundColor: HOVER_BG }}
       >
-        <Box flexDirection="row" gap={1} flexShrink={1}>
-          <Text color={s.isArchived ? 'inactive' : 'subtle'}>○</Text>
-          <Text dimColor={s.isArchived} wrap="truncate-end">
-            {s.title}
-          </Text>
-          {!isNarrow && (
+        <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+          {statusDot(s)}
+          {titleText(s, false)}
+          {!isNarrow && s.info?.model !== undefined && (
             <Text size="caption" dimColor wrap="truncate-end">
-              {baseName(s.cwd)}
+              {shortModel(s.info.model)}
             </Text>
           )}
         </Box>
@@ -330,14 +446,133 @@ export const register: Register = on => {
             />
           )}
         </Box>
+        {hoverCard(s, 1)}
       </Box>
     )
 
-    const sectionTitle = (title: string, count: number) => (
-      <Text size="caption" weight="semibold" dimColor>
-        {title} {count}
-      </Text>
-    )
+    const field = (label: string, value: string | undefined) =>
+      value === undefined || value === '' ? null : (
+        <Box key={`field:${label}`} flexDirection="row" gap={2}>
+          <Box flexShrink={0}>
+            <Text size="caption" dimColor>
+              {label}
+            </Text>
+          </Box>
+          <Text size="caption" wrap="wrap">
+            {value}
+          </Text>
+        </Box>
+      )
+
+    const statusText = (s: SessionRow) =>
+      s.isArchived
+        ? '已归档'
+        : isWorking(s, now)
+          ? '工作中'
+          : isLive(s)
+            ? '空闲（进程运行中）'
+            : '已停止'
+
+    /**
+     * 鼠标移到会话行上浮出的卡片：绝对定位在行的下方，盖住后面的行而不挤开它们。
+     * 平时 display none，所在行（带 key 的 Box）被悬停时显示；指针移到卡片上仍算在行内。
+     */
+    const hoverCard = (s: SessionRow, rowLines: number) => {
+      const info = s.info
+      const createdAt = formatDateTime(info?.createdAt)
+      const age =
+        info?.createdAt === undefined ? undefined : formatDuration(now - Date.parse(info.createdAt))
+      const parentId = info?.parentSessionId
+      const parent = parentId === undefined ? undefined : sessions.find(x => x.id === parentId)
+      const pr = prBadge(s)
+      const ctx = s.context
+      const categories = s.categories ?? []
+
+      return (
+        <Box
+          position="absolute"
+          top={rowLines}
+          left={2}
+          right={0}
+          display="none"
+          hover={{ display: 'flex' }}
+          flexDirection="column"
+          gap={1}
+          paddingX={1}
+          borderStyle="round"
+          borderColor="claude"
+          backgroundColor={CARD_BG}
+        >
+          <Text size="caption" weight="semibold" wrap="wrap">
+            {s.title}
+          </Text>
+          <Box flexDirection="column">
+            {field('状态', statusText(s))}
+            {field('模型', shortModel(info?.model))}
+            {field('强度', effortLabel(info?.effort))}
+            {field('创建', createdAt && age ? `${createdAt} · ${age}前` : createdAt)}
+            {field('活动', formatDateTime(s.lastActivityAt))}
+            {field('目录', s.cwd)}
+            {field('分支', info?.branch ?? s.branch)}
+            {field('PR', pr?.text)}
+            {field('分组', info?.groupName)}
+            {field('简称', info?.name)}
+            {field('来源', parent ? parent.title : parentId)}
+            {field('权限', info?.permissionMode)}
+            {field(
+              '快速',
+              info?.fastMode === undefined ? undefined : (FAST_MODE[info.fastMode] ?? info.fastMode),
+            )}
+            {field('远程', info?.isRemote === undefined ? undefined : info.isRemote ? '是' : '否')}
+          </Box>
+
+          {ctx && (
+            <Box flexDirection="column">
+              <Text size="caption" dimColor wrap="wrap">
+                上下文 {ctx.percentUsed}% · {formatTokens(ctx.tokensUsed)} /{' '}
+                {formatTokens(ctx.contextWindow)}
+                {ctx.autoCompactsAtPercent === undefined
+                  ? ''
+                  : ` · ${ctx.autoCompactsAtPercent}% 时自动压缩`}
+                {s.isContextStale ? ' · 上次读数' : ''}
+              </Text>
+              {Svg && categories.length > 0 && (
+                <Svg
+                  source={stackedBarSvg(categories, ctx.contextWindow)}
+                  alt={`上下文构成：${categories.map(c => `${categoryLabel(c.name)} ${formatTokens(c.tokens)}`).join('，')}`}
+                />
+              )}
+              {categories.map((c, index) => (
+                <Box
+                  key={`category:${s.id}:${c.name}`}
+                  flexDirection="row"
+                  justifyContent="space-between"
+                >
+                  <Box flexDirection="row" gap={1}>
+                    <Text size="caption" color={categoryColor(index)}>
+                      ■
+                    </Text>
+                    <Text size="caption">{categoryLabel(c.name)}</Text>
+                  </Box>
+                  <Text size="caption" tabular dimColor>
+                    {formatTokens(c.tokens)}
+                  </Text>
+                </Box>
+              ))}
+            </Box>
+          )}
+
+          <Box flexDirection="row">
+            <Button
+              key={`copy:${s.id}`}
+              label="复制会话 ID"
+              variant="secondary"
+              onPress={press => $.ui.copy({ text: s.id, surface: press.surface })}
+            />
+          </Box>
+        </Box>
+      )
+    }
 
     const moreButton = (key: string, total: number, shown: number, onPress: () => unknown) =>
       total > shown && (
@@ -349,13 +584,60 @@ export const register: Register = on => {
         />
       )
 
-    const idleLimit = isSearching ? idle.length : idleShown
-    const archivedLimit = isSearching ? archived.length : archivedShown
+    const tabs: { id: Tab; label: string; rows: SessionRow[] }[] = [
+      { id: 'working', label: '工作中', rows: working },
+      { id: 'idle', label: '空闲', rows: idle },
+      { id: 'archived', label: '已归档', rows: archived },
+    ]
+
+    /** 三栏标签：当前栏标题着色加粗，下面一条橙色指示线。 */
+    const tabHeader = (
+      <Box flexDirection="row">
+        {tabs.map(t => {
+          const isActive = t.id === tab
+          return (
+            <Box key={`tab:${t.id}`} flexDirection="column" alignItems="center" flexGrow={1} width="33%">
+              <Button key={`tab-button:${t.id}`} plain onPress={() => update($, tabAtom, () => t.id)}>
+                <Text
+                  size="caption"
+                  weight={isActive ? 'semibold' : 'regular'}
+                  color={isActive ? 'claude' : undefined}
+                  dimColor={!isActive}
+                >
+                  {t.label}
+                </Text>{' '}
+                <Text size="caption" tabular dimColor>
+                  {t.rows.length}
+                </Text>
+              </Button>
+              {Svg ? (
+                <Svg
+                  source={isActive ? TAB_LINE_ACTIVE : TAB_LINE}
+                  alt={isActive ? `${t.label}（当前）` : t.label}
+                  height={2}
+                />
+              ) : null}
+            </Box>
+          )
+        })}
+      </Box>
+    )
+
+    const current = tabs.find(t => t.id === tab)!
+    const shown = tab === 'idle' ? idleShown : tab === 'archived' ? archivedShown : current.rows.length
+    const limit = isSearching ? current.rows.length : shown
+    const rowOf = (s: SessionRow) =>
+      tab === 'archived' ? compactRow(s) : isLive(s) ? richRow(s) : compactRow(s)
+    const emptyText = isSearching
+      ? `${current.label}里没有匹配「${query.trim()}」的会话`
+      : tab === 'working'
+        ? '没有正在工作的会话'
+        : `近 ${RECENT_DAYS} 天没有${current.label}的会话`
 
     return (
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="row" gap={1} alignItems="center">
-          <Box flexGrow={1} flexShrink={1}>
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
             <Input
               key="search"
               placeholder="搜索标题、项目、分支、PR"
@@ -381,56 +663,31 @@ export const register: Register = on => {
             刷新失败：{meta.error}
           </Text>
         )}
-        {meta.note !== undefined && (
-          <Text size="caption" color="warning" wrap="wrap">
-            {meta.note}
-          </Text>
-        )}
 
-        {running.length > 0 && (
-          <Box flexDirection="column" gap={1}>
-            {sectionTitle('运行中', running.length)}
-            {running.map(runningRow)}
-          </Box>
-        )}
-        {idle.length > 0 && (
-          <Box flexDirection="column">
-            {sectionTitle('空闲', idle.length)}
-            {idle.slice(0, idleLimit).map(compactRow)}
-            {!isSearching &&
-              moreButton('more-idle', idle.length, idleShown, () =>
-                update($, idleShownAtom, n => n + LIST_PAGE),
-              )}
-          </Box>
-        )}
-        {meta.fetchedAt > 0 && !isSearching && running.length + idle.length === 0 && (
-          <Text size="caption" dimColor>
-            近 {RECENT_DAYS} 天没有活跃会话。
-          </Text>
-        )}
-        {isSearching && visible.length === 0 && (
-          <Text size="caption" dimColor>
-            没有匹配「{query.trim()}」的会话。
-          </Text>
-        )}
+        {tabHeader}
 
-        <Box flexDirection="column">
-          <Button
-            key="toggle-archived"
-            plain
-            label={`${isArchivedOpen ? '▾' : '▸'} 已归档 ${archived.length}`}
-            onPress={() => update($, archivedOpenAtom, open => !open)}
-          />
-          {isArchivedOpen && archived.slice(0, archivedLimit).map(compactRow)}
-          {isArchivedOpen &&
-            !isSearching &&
+        <Box flexDirection="column" gap={tab === 'archived' ? 0 : 1}>
+          {meta.fetchedAt > 0 && current.rows.length === 0 && (
+            <Text size="caption" dimColor>
+              {emptyText}
+            </Text>
+          )}
+          {current.rows.slice(0, limit).map(rowOf)}
+          {!isSearching &&
+            tab === 'idle' &&
+            moreButton('more-idle', idle.length, idleShown, () =>
+              update($, idleShownAtom, n => n + LIST_PAGE),
+            )}
+          {!isSearching &&
+            tab === 'archived' &&
             moreButton('more-archived', archived.length, archivedShown, () =>
               update($, archivedShownAtom, n => n + LIST_PAGE),
             )}
         </Box>
 
-        <Text size="caption" dimColor>
-          {meta.fetchedAt ? `${formatClock(meta.fetchedAt)} 更新 · ` : '加载中… · '}近 {RECENT_DAYS} 天
+        <Text size="caption" dimColor wrap="wrap">
+          {meta.fetchedAt ? `${formatClock(meta.fetchedAt)} 更新` : '加载中…'} · 近 {RECENT_DAYS} 天
+          {meta.note === undefined ? '' : ` · ${meta.note}`}
         </Text>
       </Box>
     )

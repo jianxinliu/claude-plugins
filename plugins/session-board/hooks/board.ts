@@ -50,6 +50,7 @@ export function toRow(item: unknown, isSelf: boolean): SessionRow | undefined {
     lastActivityAt: str(item.lastActivityAt),
     prNumber: num(item.prNumber),
     prState: str(item.prState),
+    link: str(item.link),
   }
 }
 
