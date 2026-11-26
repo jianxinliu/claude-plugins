@@ -224,6 +224,9 @@ test('点一次恢复即调用 unarchive_session', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
   await ui.press({ key: 'toggle-archived' })
+  const button = await ui.find({ key: 'unarchive:local_old' })
+  expect(button?.text).toBe('↺ 恢复')
+  expect(button?.props.plain).toBeUndefined()
   await ui.press({ key: 'unarchive:local_old' })
 
   const restored = calls.filter(c => c.tool === 'unarchive_session')

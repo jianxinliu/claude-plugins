@@ -324,8 +324,8 @@ export const register: Register = on => {
           {s.isArchived && (
             <Button
               key={`unarchive:${s.id}`}
-              label="恢复"
-              plain
+              label="↺ 恢复"
+              variant="secondary"
               onPress={() => pressUnarchive($, s)}
             />
           )}
