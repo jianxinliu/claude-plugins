@@ -7,6 +7,8 @@ export const TOOL_GET = 'get_session'
 export const TOOL_USAGE = 'get_usage'
 export const TOOL_UNARCHIVE = 'unarchive_session'
 
+const DAY_MS = 86_400_000
+
 type Rec = Record<string, unknown>
 
 const isRec = (v: unknown): v is Rec =>
@@ -75,6 +77,44 @@ export function parseContext(payload: unknown): ContextUsage | undefined {
   }
 }
 
+/** 各会话最后一次读到的上下文用量，存在 $.store 里，跨会话共享。 */
+export type ContextMemo = Record<string, { context: ContextUsage; at: number }>
+
+export function parseMemo(value: unknown): ContextMemo {
+  if (!isRec(value)) return {}
+  const memo: ContextMemo = {}
+  for (const [id, entry] of Object.entries(value)) {
+    if (!isRec(entry) || num(entry.at) === undefined) continue
+    const context = parseContext({ context: { ...(isRec(entry.context) ? entry.context : {}), status: 'ok' } })
+    if (context) memo[id] = { context, at: entry.at as number }
+  }
+  return memo
+}
+
+/**
+ * 有新读数的记下来，没有的沿用上次的读数并标为过期。
+ * 记录只保留本次列表里、且在 `days` 天内的会话，避免越积越多。
+ */
+export function applyMemo(
+  rows: readonly SessionRow[],
+  memo: ContextMemo,
+  now: number,
+  days: number,
+): { rows: SessionRow[]; memo: ContextMemo } {
+  const next: ContextMemo = {}
+  const merged = rows.map(row => {
+    if (row.context) {
+      next[row.id] = { context: row.context, at: now }
+      return { ...row, contextAt: now, isContextStale: false }
+    }
+    const kept = memo[row.id]
+    if (kept === undefined || now - kept.at > days * DAY_MS) return row
+    next[row.id] = kept
+    return { ...row, context: kept.context, contextAt: kept.at, isContextStale: true }
+  })
+  return { rows: merged, memo: next }
+}
+
 /** 当前会话在最前，其次运行中，再按最近活动倒序。 */
 export function sortRows(rows: readonly SessionRow[]): SessionRow[] {
   const rank = (s: SessionRow) => (s.isSelf ? 0 : s.isRunning ? 1 : 2)
@@ -84,8 +124,6 @@ export function sortRows(rows: readonly SessionRow[]): SessionRow[] {
       (b.lastActivityAt ?? '').localeCompare(a.lastActivityAt ?? ''),
   )
 }
-
-const DAY_MS = 86_400_000
 
 /** 当前会话和运行中的会话总是显示；其余按最近活动是否在 `days` 天内。 */
 export function isRecent(row: SessionRow, now: number, days: number): boolean {
@@ -122,16 +160,17 @@ export function formatTokens(n: number): string {
   return String(n)
 }
 
+/** 短写的相对时间，窄面板里不折行。 */
 export function formatAgo(iso: string | undefined, now: number): string {
   if (iso === undefined) return ''
   const at = Date.parse(iso)
   if (Number.isNaN(at)) return ''
   const min = Math.max(0, Math.floor((now - at) / 60_000))
   if (min < 1) return '刚刚'
-  if (min < 60) return `${min} 分钟前`
+  if (min < 60) return `${min}分`
   const hours = Math.floor(min / 60)
-  if (hours < 24) return `${hours} 小时前`
-  return `${Math.floor(hours / 24)} 天前`
+  if (hours < 24) return `${hours}小时`
+  return `${Math.floor(hours / 24)}天`
 }
 
 export function formatClock(ms: number): string {
@@ -146,6 +185,54 @@ export function baseName(path: string): string {
   const worktree = trimmed.match(/([^/]+)\/\.claude\/worktrees\/[^/]+$/)
   if (worktree?.[1]) return worktree[1]
   return trimmed.slice(trimmed.lastIndexOf('/') + 1) || trimmed
+}
+
+/** 搜索：标题、项目路径、分支、PR 号，不区分大小写，空格分开的词都要命中。 */
+export function matchesQuery(row: SessionRow, query: string): boolean {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (words.length === 0) return true
+  const haystack = [row.title, row.cwd, row.branch ?? '', row.prNumber === undefined ? '' : `#${row.prNumber}`]
+    .join(' ')
+    .toLowerCase()
+  return words.every(word => haystack.includes(word))
+}
+
+const BAR_WIDTH = 1000
+const BAR_HEIGHT = 12
+const BAR_RADIUS = BAR_HEIGHT / 2
+
+/**
+ * 上下文用量条的 SVG：圆角轨道，填充是横跨整条的绿→黄→红渐变（越满越红），
+ * 自动压缩的位置画一道刻度。宽高比固定，桌面端按面板宽度等比缩放。
+ */
+export function contextBarSvg(ctx: ContextUsage, isStale = false): string {
+  const percent = Math.min(100, Math.max(0, ctx.percentUsed))
+  const fillWidth = percent === 0 ? 0 : Math.max(BAR_HEIGHT, (BAR_WIDTH * percent) / 100)
+  const compactAt = ctx.autoCompactsAtPercent
+  const marker =
+    compactAt === undefined || compactAt >= 100
+      ? ''
+      : `<rect x="${(BAR_WIDTH * compactAt) / 100 - 3}" y="0" width="6" height="${BAR_HEIGHT}" rx="3" fill="#8e8e93" opacity="0.9"/>`
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${BAR_WIDTH}" height="${BAR_HEIGHT}" viewBox="0 0 ${BAR_WIDTH} ${BAR_HEIGHT}">`,
+    '<defs>',
+    `<linearGradient id="heat" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="${BAR_WIDTH}" y2="0">`,
+    '<stop offset="0" stop-color="#34c759"/>',
+    '<stop offset="0.5" stop-color="#ffcc00"/>',
+    '<stop offset="0.8" stop-color="#ff9500"/>',
+    '<stop offset="1" stop-color="#ff3b30"/>',
+    '</linearGradient>',
+    `<clipPath id="track"><rect width="${BAR_WIDTH}" height="${BAR_HEIGHT}" rx="${BAR_RADIUS}"/></clipPath>`,
+    '</defs>',
+    `<rect width="${BAR_WIDTH}" height="${BAR_HEIGHT}" rx="${BAR_RADIUS}" fill="#8e8e93" fill-opacity="0.18"/>`,
+    `<g clip-path="url(#track)"${isStale ? ' opacity="0.4"' : ''}>`,
+    fillWidth > 0
+      ? `<rect width="${fillWidth}" height="${BAR_HEIGHT}" rx="${BAR_RADIUS}" fill="url(#heat)"/>`
+      : '',
+    marker,
+    '</g>',
+    '</svg>',
+  ].join('')
 }
 
 /** 用量着色：接近自动压缩线时提醒。 */
