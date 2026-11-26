@@ -22,6 +22,9 @@ claude plugin validate .
 - **已安装插件的改动不会自动生效**：它从 marketplace 目录读取，但已经打开的会话需要执行 `/reload-plugins`。源目录搬走或改名后，旧会话里加载的还是旧模块。
 - 测试里 `$.ui.mount` 之间会保留 `$.state`（同一个 `test` 内），按「当前是否已展开」决定要不要点开关，别默认它是初始状态。
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
+- 终端的元素表里有 `Svg` 这个键，但不绘制任何东西：判断能不能画 SVG 要看 `e.surface !== 'terminal'`，不能用 `'Svg' in table`。
+- `mock.store(on)` 自己注册了 `store.get` / `store.set`，测试里再 `on('store.set')` 会报「registered twice」。要读回写入的内容，自己用这两个事件实现一个内存 store。
+- `$.store` 跨会话共享（同一个插件），适合放各会话都要用的数据，例如上次的上下文读数；`$.state` 只属于当前会话。
 
 ## 发布前
 
