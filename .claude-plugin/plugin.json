@@ -1,0 +1,6 @@
+{
+  "name": "session-board",
+  "version": "0.2.0",
+  "description": "侧边栏会话面板：活跃会话定时显示上下文用量，已归档默认折叠",
+  "types": "./types/index.d.ts"
+}
