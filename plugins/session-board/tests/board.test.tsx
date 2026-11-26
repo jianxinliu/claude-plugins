@@ -167,22 +167,39 @@ type Setup = {
   override?: (tool: string, args: Record<string, unknown>) => unknown
 }
 
-/** 内存里的 $.store，测试直接读写这个对象。 */
-function memoryStore(on: On, initial: Record<string, unknown> = {}): Record<string, unknown> {
+// 每次 store.set 的键和值，按发生顺序
+type Writes = [string, unknown][]
+
+/** 内存里的 $.store，测试直接读写这个对象；写入按顺序记在 writes 里。 */
+function memoryStore(
+  on: On,
+  initial: Record<string, unknown> = {},
+): { store: Record<string, unknown>; writes: Writes } {
   const store = { ...initial }
+  const writes: Writes = []
   on('store.get', (_, e) => ({ value: store[e.key] }) as never)
   on('store.set', (_, e) => {
     store[e.key] = JSON.parse(JSON.stringify(e.value))
+    writes.push([e.key, store[e.key]])
     return { value: undefined } as never
   })
-  return store
+  on('store.keys', () => ({ value: Object.keys(store) }) as never)
+  on('store.delete', (_, e) => {
+    delete store[e.key]
+    return { value: undefined } as never
+  })
+  return { store, writes }
 }
 
-type Mocked = { store: Record<string, unknown>; clock: ReturnType<typeof mock.clock> }
+type Mocked = {
+  store: Record<string, unknown>
+  writes: Writes
+  clock: ReturnType<typeof mock.clock>
+}
 
 function mockService(on: On, calls: Call[], setup: Setup = {}): Mocked {
   const clock = mock.clock(on, { now: NOW })
-  const store = memoryStore(on, setup.store)
+  const { store, writes } = memoryStore(on, setup.store)
   on('mcp.call', (_, e) => {
     calls.push({ tool: e.tool, args: e.args })
     const isOversize =
@@ -194,7 +211,7 @@ function mockService(on: On, calls: Call[], setup: Setup = {}): Mocked {
     return { value: { content: [{ type: 'text', text }], isError: false } } as never
   })
   on('ui.toast', () => ({ value: undefined }) as never)
-  return { store, clock }
+  return { store, writes, clock }
 }
 
 const texts = async (ui: { findAll: (q: object) => Promise<{ text: string }[]> }) =>
@@ -631,15 +648,15 @@ test('快照过期而租约在别的会话手里时不刷新，租约过期后�
   await clock.advance(1_000)
   expect(calls.filter(c => c.tool === 'list_sessions')).toEqual([])
 
-  // 下一次看快照时租约已过期：本会话接手刷新，并写回快照和租约
-  await clock.advance(15_000)
+  // 租约 20 秒到期：之前的检查都不刷新，到期后那次检查由本会话接手，写回快照和租约
+  await clock.advance(14_000)
   expect(calls.filter(c => c.tool === 'list_sessions').length).toBe(0)
   await clock.advance(15_000)
   expect(calls.filter(c => c.tool === 'list_sessions').length).toBe(2)
   expect((store['refresh-lease'] as { owner: string }).owner).toBe('local_self')
   const written = store.snapshot as { fetchedAt: number; rows: { id: string; isSelf: boolean }[] }
-  // 定时器从会话启动时算起：第 30 秒那次检查时租约已过期
-  expect(written.fetchedAt).toBe(NOW + 30_000)
+  // 检查从会话启动时算起每 5 秒一次：第 20 秒那次租约刚好到期
+  expect(written.fetchedAt).toBe(NOW + 20_000)
   expect(written.rows.some(r => r.isSelf)).toBe(false)
 })
 
@@ -648,4 +665,62 @@ test('用户关掉过面板后，新会话不再自动打开', async ($, on) => 
   const opened = await startSession($, on)
   await clock.settle()
   expect(opened).toEqual([])
+})
+
+test('会话上报的状态：需要你排最前并加醒目样式，工作中按上报判断，待回复有标记', async ($, on) => {
+  const { clock } = mockService(on, [], {
+    store: {
+      'status:local_run': { state: 'permission', at: NOW, text: 'Bash' },
+      'status:local_busy': { state: 'done', at: NOW - 60_000 },
+      // 已停止的会话的上报不算数
+      'status:local_idle': { state: 'question', at: NOW },
+    },
+  })
+  await startSession($, on)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'refresh' })
+  await clock.advance(5_000)
+
+  const all = await texts(ui)
+  expect(all.indexOf('需要你')).toBeLessThan(all.indexOf('进程在跑的空闲会话'))
+  expect(all.indexOf('进程在跑的空闲会话')).toBeLessThan(all.indexOf('工作中'))
+  expect(all).toContain('等你授权 · Bash')
+  expect((await ui.findAll({ type: 'Svg' })).some(s => s.props.alt === '需要你')).toBe(true)
+
+  // 1 分钟前有活动的会话上报了「回合结束」：不算工作中，标「待回复」
+  const busyRow = (await ui.find({ key: 'row:local_busy' }))?.text ?? ''
+  expect(busyRow).toContain('待回复')
+  expect(all.indexOf('工作中的会话')).toBeGreaterThan(all.indexOf('空闲'))
+
+  // 已停止的会话即使上报了 question 也不进「需要你」
+  expect(all).not.toContain('等你回答问题')
+  await ui.unmount()
+})
+
+test('本会话上报状态：提问、授权，状态不变时不重复写', async ($, on) => {
+  const { clock, writes } = mockService(on, [], { store: { snapshot: snapshot(NOW) } })
+  on('tool.call', () => ({ result: { answers: {} } }) as never)
+  // AskUserQuestion 直接放行，其余工具都要授权
+  on('tool.check', (_, e) => ({ decision: e.tool === 'AskUserQuestion' ? 'allow' : 'ask' }) as never)
+  await startSession($, on)
+  await clock.settle()
+
+  const states = () =>
+    writes.filter(([key]) => key === 'status:local_self').map(([, v]) => (v as { state: string; text?: string }))
+
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
+  await clock.settle()
+  expect(states().map(s => s.state)).toEqual(['question', 'working'])
+
+  await $.tool.check({ tool: 'Bash', command: 'rm -rf build' } as never)
+  await clock.settle()
+  expect(states().at(-1)).toMatchObject({ state: 'permission', text: 'Bash' })
+
+  // 状态不变时不重复写
+  const count = states().length
+  await $.tool.check({ tool: 'Bash', command: 'rm -rf build' } as never)
+  await clock.settle()
+  expect(states().length).toBe(count)
 })

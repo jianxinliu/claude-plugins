@@ -25,6 +25,8 @@ claude plugin validate .
 - 终端的元素表里有 `Svg` 这个键，但不绘制任何东西：判断能不能画 SVG 要看 `e.surface !== 'terminal'`，不能用 `'Svg' in table`。
 - `mock.store(on)` 自己注册了 `store.get` / `store.set`，测试里再 `on('store.set')` 会报「registered twice」。要读回写入的内容，自己用这两个事件实现一个内存 store。
 - **插件在每个会话里各跑一份**：`$.state` 和模块变量都只属于本会话，切到另一个会话就是另一份从头开始的实例。要「全局」的数据就写进 `$.store`（session-board 用共享快照 + 刷新租约，只让一个会话调用会话服务）。快照里不要存因会话而异的字段（例如「当前会话」），读出来时再按本会话补上。
+- **会话状态靠各会话自己上报**：会话服务不提供「正在执行 / 等授权」。插件听本会话的 `turn.start`、`turn.complete`、`prompt.submit`、`tool.check`（结果为 `ask`）、`tool.run`、`tool.call`（`AskUserQuestion`）、`ui.notify`，写进 `$.store`。`tool.check` 在权限模式放行之前触发，bypass 模式下也可能先看到 `ask`，所以要在 `tool.run` 时改回工作中。`AskUserQuestion` 本身也会经过 `tool.check`，要跳过。
+- 钩子里 `void` 出去的异步写入要接 `.catch`（写进 `$.ui.log(..., { to: 'debug' })`）：测试结束或模块卸载后写 store 会被拒，没接住就是「a rejection nothing handled」。测试工具的 `$.ui` 没有 `notify`，通知这一路没法在单元测试里触发。
 - **没有模态弹框，面板里也收不到右键**：`$.ui.ask` 只能提问；再 `$.ui.open` 一个面板会变成同一侧栏里的另一个标签页；`ContextMenu`（右键菜单）只对对话记录开放。要看详情就用按钮在行下方展开。
 - 悬停浮出卡片（绝对定位 + `display="none"` + `hover={{ display: 'flex' }}`）在桌面端能显示，但 `backgroundColor="inverseText"` 不会变成不透明底色，卡片和下面的行叠在一起看不清（2026-11-26 实测）。主题色 `promptBorder` 做悬停底色太重。
 - **跳到任意会话**：app 的 `open_session_in` 只接受本会话和它启动的子会话。插件里用 `$.process.run(['open', link])` 打开 `list_sessions` 给的 `claude://claude.ai/epitaxy/<id>` 深链接，macOS 上实测可用。

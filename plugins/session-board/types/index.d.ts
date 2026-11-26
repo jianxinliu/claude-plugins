@@ -47,6 +47,14 @@ export type SessionInfo = {
 
 export type ContextCategory = { name: string; tokens: number }
 
+/**
+ * 各会话自己上报的状态（插件在每个会话里各跑一份，听本会话的事件写进 $.store）：
+ * working 回合进行中；permission 等你授权；question 等你回答；notify 发了通知；done 回合结束、等你回复。
+ */
+export type AttentionState = 'working' | 'permission' | 'question' | 'notify' | 'done'
+
+export type SessionStatus = { state: AttentionState; at: number; text?: string }
+
 export type BoardMeta = {
   fetchedAt: number
   error?: string
@@ -61,6 +69,7 @@ declare module 'claude-code' {
       meta: Shaped<BoardMeta>
       tab: 'active' | 'archived'
       expanded: string
+      statuses: Shaped<Record<string, SessionStatus>>
       archivedShown: number
       idleShown: number
       query: string

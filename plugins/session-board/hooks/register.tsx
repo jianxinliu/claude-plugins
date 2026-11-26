@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { BoardMeta, ContextUsage, SessionRow } from '../types'
+import type { AttentionState, BoardMeta, ContextUsage, SessionRow, SessionStatus } from '../types'
 import {
   MCP_SERVER,
   OversizeError,
@@ -46,8 +46,8 @@ const PANE = 'session-board'
 const PANE_TITLE = '会话'
 // 共享快照超过这么久才重新拉取
 const REFRESH_MS = 60_000
-// 每个会话多久看一次共享快照；只读 $.store，不调用会话服务
-const TICK_MS = 15_000
+// 每个会话多久看一次共享快照和各会话上报的状态；只读 $.store，不调用会话服务
+const TICK_MS = 5_000
 const FIRST_TICK_MS = 1_000
 // 负责刷新的会话持有租约的时长；过期后由下一个看到快照过期的会话接手
 const LEASE_MS = 45_000
@@ -68,6 +68,10 @@ const INFO_KEY = 'session-info'
 const SNAPSHOT_KEY = 'snapshot'
 const LEASE_KEY = 'refresh-lease'
 const PANE_OPEN_KEY = 'pane-open'
+// 各会话上报自己状态的键前缀：status:<会话 id>
+const STATUS_PREFIX = 'status:'
+// 回合结束后这么久内标「待回复」，再久就当普通空闲
+const DONE_FRESH_MS = 60 * 60_000
 // 快照格式变了就换版本号，旧快照直接丢弃
 const SNAPSHOT_VERSION = 1
 // 「工作中」状态点的颜色（Claude 橙）
@@ -84,6 +88,11 @@ const metaAtom = atom(
 const tabAtom = atom({ plugin: 'session-board', key: 'tab' } as const, 'active' as Tab)
 // 展开详情的会话；空串表示都收起
 const expandedAtom = atom({ plugin: 'session-board', key: 'expanded' } as const, '')
+const statusesAtom = atom(
+  { plugin: 'session-board', key: 'statuses' } as const,
+  {} as Record<string, SessionStatus>,
+  { shape: 'statuses-1' },
+)
 const archivedShownAtom = atom(
   { plugin: 'session-board', key: 'archivedShown' } as const,
   LIST_PAGE,
@@ -197,11 +206,58 @@ async function adopt($: Engine, snap: Snapshot): Promise<void> {
   await update($, metaAtom, () => ({ fetchedAt: snap.fetchedAt, note: snap.note }))
 }
 
+const ATTENTION_STATES: readonly AttentionState[] = ['working', 'permission', 'question', 'notify', 'done']
+
+function parseStatus(value: unknown): SessionStatus | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const status = value as Partial<SessionStatus>
+  if (!ATTENTION_STATES.includes(status.state as AttentionState) || typeof status.at !== 'number') {
+    return undefined
+  }
+  return { state: status.state!, at: status.at, text: typeof status.text === 'string' ? status.text : undefined }
+}
+
+// 上次写出的状态，相同就不再写，避免每个工具调用都写 $.store
+let lastStatus = ''
+
+/** 本会话上报自己的状态，供各会话的面板读取。 */
+async function setStatus($: Engine, state: AttentionState, text?: string): Promise<void> {
+  if (selfId === '') return
+  const signature = `${state}\u0000${text ?? ''}`
+  if (signature === lastStatus) return
+  lastStatus = signature
+  await $.store.set(`${STATUS_PREFIX}${selfId}`, { state, at: await $.clock.now(), text })
+}
+
+/** 事件钩子里上报状态不等待结果（不拖慢工具调用），失败写进调试日志。 */
+function report($: Engine, state: AttentionState, text?: string): void {
+  setStatus($, state, text).catch(err =>
+    $.ui.log(`session-board：上报状态 ${state} 失败：${err instanceof Error ? err.message : String(err)}`, {
+      to: 'debug',
+    }),
+  )
+}
+
+/** 读各会话上报的状态，有变化才写进本会话的状态。 */
+async function pullStatuses($: Engine): Promise<void> {
+  const keys = (await $.store.keys()).filter(key => key.startsWith(STATUS_PREFIX))
+  const statuses: Record<string, SessionStatus> = {}
+  for (const key of keys) {
+    const status = parseStatus(await $.store.get(key))
+    if (status) statuses[key.slice(STATUS_PREFIX.length)] = status
+  }
+  const current = await read($, statusesAtom)
+  if (JSON.stringify(current) !== JSON.stringify(statuses)) {
+    await update($, statusesAtom, () => statuses)
+  }
+}
+
 /**
  * 每个会话定时调用：快照还新就直接用；过期了且租约空闲（或本来就归自己）才去刷新，
  * 这样同一时刻只有一个会话在调用会话服务。
  */
 async function tick($: Engine): Promise<void> {
+  await pullStatuses($)
   const now = await $.clock.now()
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap === undefined || now - snap.fetchedAt >= REFRESH_MS) {
@@ -312,6 +368,9 @@ async function pressUnarchive($: Engine, row: SessionRow): Promise<void> {
 }
 
 const FAST_MODE: Record<string, string> = { on: '开', off: '关', cooldown: '冷却中' }
+const ASK_TOOL = 'AskUserQuestion'
+// 「需要你」的状态点颜色（琥珀）
+const ATTENTION_COLOR = '#f5a623'
 type Tab = 'active' | 'archived'
 
 // 标签下的指示线：当前栏是橙色实线，其余是浅灰细线
@@ -347,6 +406,55 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // 以下监听本会话的事件，上报「工作中 / 等你授权 / 等你回答 / 有通知 / 待回复」。
+  // 只看主回合：子 agent 的回合开始结束不代表会话在等人。
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) report($, 'working')
+    return next(e)
+  })
+
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId === undefined) report($, 'done')
+    return next(e)
+  })
+
+  on('prompt.submit', ($, e, next) => {
+    report($, 'working')
+    return next(e)
+  })
+
+  // 判定为 ask 时会弹权限确认；它在权限模式放行之前触发，所以工具一开始执行就改回工作中
+  on('tool.check', async ($, e, next) => {
+    const verdict = await next(e)
+    // AskUserQuestion 本身就是在问人，由下面的 tool.call 钩子标成「等你回答」
+    if (verdict.decision === 'ask' && e.agentId === undefined && e.tool !== ASK_TOOL) {
+      report($, 'permission', e.tool)
+    }
+    return verdict
+  })
+
+  on('tool.run', ($, e, next) => {
+    if (e.tool !== ASK_TOOL) report($, 'working')
+    return next(e)
+  })
+
+  on('tool.call', { tool: ASK_TOOL }, async ($, e, next) => {
+    report($, 'question')
+    const result = await next(e)
+    report($, 'working')
+    return result
+  })
+
+  on('ui.notify', ($, e, next) => {
+    report($, 'notify', e.text)
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (selfId !== '') await $.store.delete(`${STATUS_PREFIX}${selfId}`)
+    return next(e)
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const table = $.ui.resolve(e)
     const { Box, Text, Button, Progress, Input } = table
@@ -360,25 +468,51 @@ export const register: Register = on => {
     const isSearching = query.trim() !== ''
     const tab = await read($, tabAtom)
     const expanded = await read($, expandedAtom)
+    const statuses = await read($, statusesAtom)
     const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
 
     const now = meta.fetchedAt
     const visible = sessions
       .filter(s => isRecent(s, now, RECENT_DAYS))
       .filter(s => matchesQuery(s, query))
-    const working = visible.filter(s => isWorking(s, now))
+    // 会话自己上报的状态；进程不在了的会话不看（上报的可能是退出前的旧状态）
+    const statusOf = (s: SessionRow) => (isLive(s) ? statuses[s.id] : undefined)
+    const needsYou = (s: SessionRow) => {
+      const state = statusOf(s)?.state
+      return state === 'permission' || state === 'question' || state === 'notify'
+    }
+    // 有上报就按上报；没装新版插件的会话没有上报，退回按最近活动时间判断
+    const isBusy = (s: SessionRow) => {
+      const status = statusOf(s)
+      return status ? status.state === 'working' : isWorking(s, now)
+    }
+    const awaitsReply = (s: SessionRow) => {
+      const status = statusOf(s)
+      return status?.state === 'done' && now - status.at <= DONE_FRESH_MS
+    }
+
+    const active = visible.filter(s => !s.isArchived)
+    const attention = active.filter(needsYou)
+    const working = active.filter(s => !needsYou(s) && isBusy(s))
     // 空闲：进程还在但最近没动静的（保持两行样式）在前，进程已停止的在后
-    const idle = visible.filter(s => !s.isArchived && !isWorking(s, now))
+    const idle = active.filter(s => !needsYou(s) && !isBusy(s))
     const archived = visible.filter(s => s.isArchived)
 
     if (e.props.placement === 'widget') {
       const peak = Math.max(0, ...visible.filter(isLive).map(s => s.context?.percentUsed ?? 0))
       return (
-        <Text size="caption">
-          工作中 {working.length} · 上下文最高 {peak}%
+        <Text size="caption" color={attention.length > 0 ? 'warning' : undefined}>
+          {attention.length > 0 ? `需要你 ${attention.length} · ` : ''}工作中 {working.length} · 上下文最高 {peak}%
         </Text>
       )
     }
+
+    const attentionText = (status: SessionStatus) =>
+      status.state === 'permission'
+        ? `等你授权${status.text ? ` · ${status.text}` : ''}`
+        : status.state === 'question'
+          ? '等你回答问题'
+          : `通知：${status.text ?? ''}`
 
     /** 点标题在 app 里切到该会话。 */
     const titleText = (s: SessionRow, isBold: boolean) => (
@@ -390,7 +524,14 @@ export const register: Register = on => {
     )
 
     const statusDot = (s: SessionRow) => {
-      if (isWorking(s, now)) {
+      if (needsYou(s)) {
+        return Svg ? (
+          <Svg source={pulseDotSvg(ATTENTION_COLOR)} alt="需要你" width={12} height={12} />
+        ) : (
+          <Text color="warning">!</Text>
+        )
+      }
+      if (isBusy(s)) {
         return Svg ? (
           <Svg source={pulseDotSvg(WORKING_COLOR)} alt="工作中" width={12} height={12} />
         ) : (
@@ -431,23 +572,43 @@ export const register: Register = on => {
         .filter(Boolean)
         .join(' · ')
 
-    /** 两行样式：工作中，以及进程还在的空闲会话。 */
+    /** 两行样式：需要你、工作中，以及进程还在的空闲会话。需要你的行加琥珀色边框和一行说明。 */
     const richRow = (s: SessionRow) => {
       const pr = prBadge(s)
+      const status = statusOf(s)
+      const isAttention = needsYou(s)
       return (
-        <Box key={`row:${s.id}`} flexDirection="column">
+        <Box
+          key={`row:${s.id}`}
+          flexDirection="column"
+          borderStyle={isAttention ? 'round' : undefined}
+          borderColor={isAttention ? 'warning' : undefined}
+          paddingX={isAttention ? 1 : 0}
+        >
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
             <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
               {statusDot(s)}
               {titleText(s, true)}
             </Box>
             <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
+              {awaitsReply(s) && (
+                <Text size="caption" color="suggestion">
+                  待回复
+                </Text>
+              )}
               <Text size="caption" dimColor>
                 {s.isSelf ? '当前' : formatAgo(s.lastActivityAt, now)}
               </Text>
               {infoButton(s)}
             </Box>
           </Box>
+          {isAttention && status && (
+            <Box paddingLeft={2}>
+              <Text size="caption" weight="semibold" color="warning" wrap="truncate-end">
+                {attentionText(status)}
+              </Text>
+            </Box>
+          )}
           <Box flexDirection="row" justifyContent="space-between" gap={1} paddingLeft={2}>
             <Box flexDirection="row" gap={1} flexShrink={1} minWidth={0}>
               <Text size="caption" dimColor wrap="truncate-end">
@@ -553,7 +714,9 @@ export const register: Register = on => {
     const statusText = (s: SessionRow) =>
       s.isArchived
         ? '已归档'
-        : isWorking(s, now)
+        : needsYou(s)
+          ? attentionText(statusOf(s)!)
+          : isBusy(s)
           ? '工作中'
           : isLive(s)
             ? '空闲（进程运行中）'
@@ -660,7 +823,6 @@ export const register: Register = on => {
         />
       )
 
-    const active = [...working, ...idle]
     const tabs: { id: Tab; label: string; count: number }[] = [
       { id: 'active', label: '活跃', count: active.length },
       { id: 'archived', label: '已归档', count: archived.length },
@@ -699,7 +861,7 @@ export const register: Register = on => {
       </Box>
     )
 
-    const sectionTitle = (title: string, count: number, color?: 'claude') => (
+    const sectionTitle = (title: string, count: number, color?: 'claude' | 'warning') => (
       <Box flexDirection="row" gap={1}>
         <Text size="caption" weight="semibold" color={color} dimColor={color === undefined}>
           {title}
@@ -717,6 +879,12 @@ export const register: Register = on => {
 
     const activeBody = (
       <Box flexDirection="column" gap={1}>
+        {attention.length > 0 && (
+          <Box flexDirection="column" gap={1}>
+            {sectionTitle('需要你', attention.length, 'warning')}
+            {attention.map(richRow)}
+          </Box>
+        )}
         {working.length > 0 && (
           <Box flexDirection="column" gap={1}>
             {sectionTitle('工作中', working.length, 'claude')}
