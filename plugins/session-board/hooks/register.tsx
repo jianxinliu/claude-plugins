@@ -1,7 +1,15 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { AttentionState, BoardMeta, ContextUsage, SessionRow, SessionStatus } from '../types'
+import type {
+  AttentionState,
+  BoardMeta,
+  ContextUsage,
+  Editing,
+  SessionRow,
+  SessionStatus,
+  SidebarSection,
+} from '../types'
 import {
   MCP_SERVER,
   OversizeError,
@@ -41,6 +49,24 @@ import {
   shortModel,
   stackedBarSvg,
 } from './detail'
+import {
+  BUCKET_LABELS,
+  PINNED_ID,
+  SIDEBAR_SERVER,
+  TOOL_CREATE_SECTION,
+  TOOL_DELETE_SECTION,
+  TOOL_MOVE,
+  TOOL_PIN,
+  TOOL_RENAME,
+  TOOL_RENAME_SECTION,
+  TOOL_SECTIONS,
+  UNGROUPED_ID,
+  layoutSection,
+  parseSections,
+  placeInSections,
+  sectionLabel,
+  sectionsFromRows,
+} from './sidebar'
 
 const PANE = 'session-board'
 const PANE_TITLE = '会话'
@@ -57,7 +83,7 @@ const RECENT_DAYS = 14
 const LIST_LIMITS = [100, 50] as const
 // 停止的会话每次刷新最多补查这么多个的详情，避免首次打开时一下发上百个请求
 const INFO_BATCH = 15
-// 空闲、已归档每次显示的条数
+// 每个分区、已归档每次显示的条数
 const LIST_PAGE = 20
 // 面板窄于这个列数时隐藏项目、分支和 PR
 const NARROW_COLUMNS = 44
@@ -68,17 +94,19 @@ const INFO_KEY = 'session-info'
 const SNAPSHOT_KEY = 'snapshot'
 const LEASE_KEY = 'refresh-lease'
 const PANE_OPEN_KEY = 'pane-open'
+// $.store 的键：折叠起来的分区，各会话共用
+const COLLAPSED_KEY = 'collapsed-sections'
 // 各会话上报自己状态的键前缀：status:<会话 id>
 const STATUS_PREFIX = 'status:'
 // 回合结束后这么久内标「待回复」，再久就当普通空闲
 const DONE_FRESH_MS = 60 * 60_000
 // 快照格式变了就换版本号，旧快照直接丢弃
-const SNAPSHOT_VERSION = 1
+const SNAPSHOT_VERSION = 2
 // 「工作中」状态点的颜色（Claude 橙）
 const WORKING_COLOR = '#d97757'
 
 const sessionsAtom = atom({ plugin: 'session-board', key: 'sessions' } as const, [], {
-  shape: 'sessions-4',
+  shape: 'sessions-5',
 })
 const metaAtom = atom(
   { plugin: 'session-board', key: 'meta' } as const,
@@ -97,24 +125,53 @@ const archivedShownAtom = atom(
   { plugin: 'session-board', key: 'archivedShown' } as const,
   LIST_PAGE,
 )
-const idleShownAtom = atom({ plugin: 'session-board', key: 'idleShown' } as const, LIST_PAGE)
+const sectionShownAtom = atom(
+  { plugin: 'session-board', key: 'sectionShown' } as const,
+  {} as Record<string, number>,
+  { shape: 'section-shown-1' },
+)
+const sectionsAtom = atom(
+  { plugin: 'session-board', key: 'sections' } as const,
+  [] as SidebarSection[],
+  { shape: 'sections-1' },
+)
+const collapsedAtom = atom(
+  { plugin: 'session-board', key: 'collapsed' } as const,
+  [] as string[],
+  { shape: 'collapsed-1' },
+)
+const NOT_EDITING: Editing = { kind: 'none' }
+const editingAtom = atom({ plugin: 'session-board', key: 'editing' } as const, NOT_EDITING, {
+  shape: 'editing-1',
+})
 const queryAtom = atom({ plugin: 'session-board', key: 'query' } as const, '')
 
 type Engine = EngineInterface
 
-async function callService(
+/** 调用 app 的 MCP 工具，出错时带上工具名和返回的说明抛出；返回原样的 content。 */
+async function callRaw(
   $: Engine,
+  server: string,
   tool: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
-  const result = await $.mcp.call(MCP_SERVER, tool, args)
+  const result = await $.mcp.call(server, tool, args)
   if (result.isError === true) {
     const text = result.content
       .map(block => ('text' in block && typeof block.text === 'string' ? block.text : ''))
       .join('')
     throw new Error(`${tool} 出错：${text.slice(0, 200)}`)
   }
-  return payloadOf(result.content)
+  return result.content
+}
+
+async function callService(
+  $: Engine,
+  tool: string,
+  args: Record<string, unknown>,
+  server = MCP_SERVER,
+): Promise<unknown> {
+  return payloadOf(await callRaw($, server, tool, args))
 }
 
 const sessionArg = (row: SessionRow) => ({ session_id: row.isSelf ? 'self' : row.id })
@@ -176,13 +233,20 @@ async function withSessionInfo(
   return rows.map(row => (kept[row.id] ? { ...row, info: kept[row.id] } : row))
 }
 
-type Snapshot = { version: number; rows: SessionRow[]; fetchedAt: number; note?: string }
+type Snapshot = {
+  version: number
+  rows: SessionRow[]
+  // 原生侧边栏的分区；app 窗口没开、取不到时按会话上的分组拼出
+  sections: SidebarSection[]
+  fetchedAt: number
+  note?: string
+}
 
 function parseSnapshot(value: unknown): Snapshot | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const snap = value as Partial<Snapshot>
   if (snap.version !== SNAPSHOT_VERSION || !Array.isArray(snap.rows)) return undefined
-  if (typeof snap.fetchedAt !== 'number') return undefined
+  if (typeof snap.fetchedAt !== 'number' || !Array.isArray(snap.sections)) return undefined
   return snap as Snapshot
 }
 
@@ -203,6 +267,7 @@ let selfId = ''
 async function adopt($: Engine, snap: Snapshot): Promise<void> {
   const rows = snap.rows.map(row => ({ ...row, isSelf: row.id === selfId }))
   await update($, sessionsAtom, () => sortRows(rows))
+  await update($, sectionsAtom, () => snap.sections)
   await update($, metaAtom, () => ({ fetchedAt: snap.fetchedAt, note: snap.note }))
 }
 
@@ -279,15 +344,24 @@ async function start($: Engine): Promise<void> {
   selfId = self?.id ?? ''
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap !== undefined) await adopt($, snap)
+  const collapsed = await $.store.get(COLLAPSED_KEY)
+  if (Array.isArray(collapsed)) {
+    await update($, collapsedAtom, () => collapsed.filter((id): id is string => typeof id === 'string'))
+  }
   if ((await $.store.get(PANE_OPEN_KEY)) !== false) {
     await $.ui.open({ id: PANE, title: PANE_TITLE })
   }
 }
 
 let isRefreshing = false
+// 刷新进行中又要求刷新（例如刚改了分区）：这一轮结束后再刷一次，免得读到改之前的结果
+let isRefreshQueued = false
 
 async function refresh($: Engine): Promise<void> {
-  if (isRefreshing) return
+  if (isRefreshing) {
+    isRefreshQueued = true
+    return
+  }
   isRefreshing = true
   try {
     const now = await $.clock.now()
@@ -300,6 +374,9 @@ async function refresh($: Engine): Promise<void> {
     )
     const self = toRow(selfPayload, true)
     const listed = mergeRows(self ? [self] : [], active.rows, all.rows)
+    const sections = await callService($, TOOL_SECTIONS, {}, SIDEBAR_SERVER)
+      .then(parseSections)
+      .catch(async () => parseSnapshot(await $.store.get(SNAPSHOT_KEY))?.sections ?? sectionsFromRows(listed))
     const rows = await withSessionInfo($, listed, selfPayload, now)
 
     const withContext = await Promise.all(
@@ -322,6 +399,7 @@ async function refresh($: Engine): Promise<void> {
       version: SNAPSHOT_VERSION,
       // 「当前」因会话而异，不写进共享快照
       rows: applied.rows.map(row => ({ ...row, isSelf: false })),
+      sections,
       fetchedAt: now,
       note: isCut ? `会话较多，只取了最近 ${LIST_LIMITS[0]} 个` : undefined,
     }
@@ -332,7 +410,159 @@ async function refresh($: Engine): Promise<void> {
     await update($, metaAtom, meta => ({ ...meta, error }))
   } finally {
     isRefreshing = false
+    if (isRefreshQueued) {
+      isRefreshQueued = false
+      void refresh($)
+    }
   }
+}
+
+/** 先在本会话改掉显示（不等刷新），再把同样的改动写进共享快照，其他会话的面板也跟着变。 */
+async function patchLocal(
+  $: Engine,
+  patch: { row?: (row: SessionRow) => SessionRow; sections?: (s: SidebarSection[]) => SidebarSection[] },
+): Promise<void> {
+  if (patch.row) await update($, sessionsAtom, rows => rows.map(patch.row!))
+  if (patch.sections) await update($, sectionsAtom, patch.sections)
+  const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
+  if (snap === undefined) return
+  await $.store.set(SNAPSHOT_KEY, {
+    ...snap,
+    rows: patch.row ? snap.rows.map(patch.row) : snap.rows,
+    sections: patch.sections ? patch.sections(snap.sections) : snap.sections,
+  })
+}
+
+/**
+ * 调 app 的侧边栏 / 会话工具改东西：成功后先改本地显示再刷新；失败（包括 app 弹出确认后被拒）提示原因。
+ * 返回是否成功。
+ */
+async function act(
+  $: Engine,
+  what: string,
+  call: () => Promise<unknown>,
+  patch: Parameters<typeof patchLocal>[1] = {},
+): Promise<boolean> {
+  try {
+    await call()
+  } catch (err) {
+    $.ui.toast(`${what}失败：${err instanceof Error ? err.message : String(err)}`)
+    return false
+  }
+  await patchLocal($, patch).catch(err =>
+    $.ui.log(`session-board：${what}后更新显示失败：${err instanceof Error ? err.message : String(err)}`, {
+      to: 'debug',
+    }),
+  )
+  void refresh($)
+  return true
+}
+
+const idArg = (row: SessionRow) => (row.isSelf ? 'self' : row.id)
+const sameRow = (row: SessionRow, change: (r: SessionRow) => SessionRow) => (r: SessionRow) =>
+  r.id === row.id ? change(r) : r
+
+async function renameSession($: Engine, row: SessionRow, title: string): Promise<void> {
+  const next = title.trim()
+  if (next === '' || next === row.title) {
+    await update($, editingAtom, () => NOT_EDITING)
+    return
+  }
+  const ok = await act(
+    $,
+    '改名',
+    () => callRaw($, MCP_SERVER, TOOL_RENAME, { session_id: idArg(row), title: next }),
+    { row: sameRow(row, r => ({ ...r, title: next })) },
+  )
+  if (ok) await update($, editingAtom, () => NOT_EDITING)
+}
+
+async function setPinned($: Engine, row: SessionRow, isPinned: boolean): Promise<void> {
+  await act(
+    $,
+    isPinned ? '置顶' : '取消置顶',
+    () => callRaw($, SIDEBAR_SERVER, TOOL_PIN, { session_id: idArg(row), pinned: isPinned }),
+    { row: sameRow(row, r => ({ ...r, isPinned })) },
+  )
+}
+
+async function moveToSection($: Engine, row: SessionRow, section: SidebarSection): Promise<void> {
+  const isUngrouped = section.kind === 'sessions'
+  await act(
+    $,
+    `移到「${sectionLabel(section)}」`,
+    () =>
+      callRaw($, SIDEBAR_SERVER, TOOL_MOVE, {
+        session_ids: [idArg(row)],
+        section_id: isUngrouped ? UNGROUPED_ID : section.id,
+      }),
+    {
+      // app 的规则：移进分区会取消置顶，移回未分组保留置顶
+      row: sameRow(row, r => ({
+        ...r,
+        groupId: isUngrouped ? undefined : section.id,
+        groupName: isUngrouped ? undefined : section.name,
+        isPinned: isUngrouped ? r.isPinned : false,
+      })),
+    },
+  )
+}
+
+const SECTION_NAME_MAX = 200
+
+function checkSectionName($: Engine, name: string): string | undefined {
+  const trimmed = name.trim()
+  if (trimmed === '') return undefined
+  if (trimmed.length > SECTION_NAME_MAX) {
+    $.ui.toast(`分区名称最多 ${SECTION_NAME_MAX} 个字`)
+    return undefined
+  }
+  return trimmed
+}
+
+async function createSection($: Engine, name: string): Promise<void> {
+  const trimmed = checkSectionName($, name)
+  if (trimmed === undefined) return
+  const ok = await act($, `新建分区「${trimmed}」`, () =>
+    callRaw($, SIDEBAR_SERVER, TOOL_CREATE_SECTION, { name: trimmed }),
+  )
+  if (ok) await update($, editingAtom, () => NOT_EDITING)
+}
+
+async function renameSection($: Engine, section: SidebarSection, name: string): Promise<void> {
+  const trimmed = checkSectionName($, name)
+  if (trimmed === undefined || trimmed === section.name) return
+  const ok = await act(
+    $,
+    `分区改名为「${trimmed}」`,
+    () => callRaw($, SIDEBAR_SERVER, TOOL_RENAME_SECTION, { section_id: section.id, name: trimmed }),
+    {
+      sections: list => list.map(s => (s.id === section.id ? { ...s, name: trimmed } : s)),
+      row: r => (r.groupId === section.id ? { ...r, groupName: trimmed } : r),
+    },
+  )
+  if (ok) await update($, editingAtom, () => NOT_EDITING)
+}
+
+async function deleteSection($: Engine, section: SidebarSection): Promise<void> {
+  const ok = await act(
+    $,
+    `删除分区「${sectionLabel(section)}」`,
+    () => callRaw($, SIDEBAR_SERVER, TOOL_DELETE_SECTION, { section_id: section.id }),
+    {
+      // app 的规则：分区删掉后里面的会话回到未分组
+      sections: list => list.filter(s => s.id !== section.id),
+      row: r => (r.groupId === section.id ? { ...r, groupId: undefined, groupName: undefined } : r),
+    },
+  )
+  if (ok) await update($, editingAtom, () => NOT_EDITING)
+}
+
+async function toggleCollapsed($: Engine, id: string): Promise<void> {
+  const next = await update($, collapsedAtom, ids =>
+    ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id],
+  )
+  await $.store.set(COLLAPSED_KEY, next)
 }
 
 /**
@@ -457,13 +687,16 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const table = $.ui.resolve(e)
-    const { Box, Text, Button, Progress, Input } = table
+    const { Box, Text, Button, Progress, Input, Select } = table
     // 终端画不出 Svg（元素表里有这个键，但不绘制），退回文字和 Progress
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
     const sessions = await read($, sessionsAtom)
     const meta = await read($, metaAtom)
     const archivedShown = await read($, archivedShownAtom)
-    const idleShown = await read($, idleShownAtom)
+    const sectionShown = await read($, sectionShownAtom)
+    const storedSections = await read($, sectionsAtom)
+    const collapsed = await read($, collapsedAtom)
+    const editing = await read($, editingAtom)
     const query = await read($, queryAtom)
     const isSearching = query.trim() !== ''
     const tab = await read($, tabAtom)
@@ -494,9 +727,11 @@ export const register: Register = on => {
     const active = visible.filter(s => !s.isArchived)
     const attention = active.filter(needsYou)
     const working = active.filter(s => !needsYou(s) && isBusy(s))
-    // 空闲：进程还在但最近没动静的（保持两行样式）在前，进程已停止的在后
-    const idle = active.filter(s => !needsYou(s) && !isBusy(s))
     const archived = visible.filter(s => s.isArchived)
+    // 还没取到分区列表（旧快照、首次加载）时按会话上的分组拼出
+    const sections = storedSections.length > 0 ? storedSections : sectionsFromRows(sessions)
+    const manualSections = sections.filter(sec => sec.kind === 'manual')
+    const placed = placeInSections(active, sections)
 
     if (e.props.placement === 'widget') {
       const peak = Math.max(0, ...visible.filter(isLive).map(s => s.context?.percentUsed ?? 0))
@@ -572,8 +807,15 @@ export const register: Register = on => {
         .filter(Boolean)
         .join(' · ')
 
-    /** 两行样式：需要你、工作中，以及进程还在的空闲会话。需要你的行加琥珀色边框和一行说明。 */
-    const richRow = (s: SessionRow) => {
+    // 子会话行首的连接符，跟在父会话下面
+    const childMark = (
+      <Text size="caption" dimColor>
+        └
+      </Text>
+    )
+
+    /** 两行样式：进程还在的会话。需要你的行加琥珀色边框和一行说明。 */
+    const richRow = (s: SessionRow, depth = 0) => {
       const pr = prBadge(s)
       const status = statusOf(s)
       const isAttention = needsYou(s)
@@ -584,9 +826,11 @@ export const register: Register = on => {
           borderStyle={isAttention ? 'round' : undefined}
           borderColor={isAttention ? 'warning' : undefined}
           paddingX={isAttention ? 1 : 0}
+          marginLeft={depth * 2}
         >
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
             <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+              {depth > 0 && childMark}
               {statusDot(s)}
               {titleText(s, true)}
             </Box>
@@ -650,11 +894,12 @@ export const register: Register = on => {
       )
     }
 
-    /** 一行样式：进程已停止的空闲会话、已归档会话。 */
-    const compactRow = (s: SessionRow) => (
-      <Box key={`row:${s.id}`} flexDirection="column">
+    /** 一行样式：进程已停止的会话、已归档会话。 */
+    const compactRow = (s: SessionRow, depth = 0) => (
+      <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
           <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+            {depth > 0 && childMark}
             {statusDot(s)}
             {titleText(s, false)}
             {!isNarrow && s.info?.model !== undefined && (
@@ -722,6 +967,49 @@ export const register: Register = on => {
             ? '空闲（进程运行中）'
             : '已停止'
 
+    /** 详情卡片顶部：改名、置顶、移到分区，都直接改 app 原生侧边栏的数据。 */
+    const sessionActions = (s: SessionRow) => {
+      const draft =
+        editing.kind === 'rename-session' && editing.id === s.id ? editing.text : s.title
+      const current = s.groupId !== undefined && manualSections.some(sec => sec.id === s.groupId)
+        ? s.groupId
+        : UNGROUPED_ID
+      const ungrouped = sections.find(sec => sec.kind === 'sessions') ?? sectionsFromRows([]).at(-1)!
+      const targets = [...manualSections, ungrouped]
+      return (
+        <Box key={`actions:${s.id}`} flexDirection="column" gap={1}>
+          <Input
+            key={`rename:${s.id}`}
+            label="名称"
+            value={draft}
+            submitLabel="改名"
+            onInput={text => update($, editingAtom, (): Editing => ({ kind: 'rename-session', id: s.id, text }))}
+            onSubmit={text => renameSession($, s, text)}
+          />
+          <Box flexDirection="row" gap={1} alignItems="center">
+            <Button
+              key={`pin:${s.id}`}
+              label={s.isPinned ? '取消置顶' : '置顶'}
+              variant="secondary"
+              onPress={() => setPinned($, s, !s.isPinned)}
+            />
+            <Box flexGrow={1} flexShrink={1} minWidth={0}>
+              <Select
+                key={`move:${s.id}`}
+                label="分区"
+                value={current}
+                options={targets.map(sec => ({ value: sec.id, label: sectionLabel(sec) }))}
+                onSelect={id => {
+                  const target = targets.find(sec => sec.id === id)
+                  if (target && id !== current) void moveToSection($, s, target)
+                }}
+              />
+            </Box>
+          </Box>
+        </Box>
+      )
+    }
+
     /** 点「⋯」后在行下方展开的详情卡片。 */
     const detailCard = (s: SessionRow) => {
       const info = s.info
@@ -745,6 +1033,7 @@ export const register: Register = on => {
           borderStyle="round"
           borderColor="claude"
         >
+          {!s.isArchived && sessionActions(s)}
           <Box flexDirection="column">
             {field('状态', statusText(s))}
             {field('模型', shortModel(info?.model))}
@@ -754,7 +1043,7 @@ export const register: Register = on => {
             {field('目录', s.cwd)}
             {field('分支', info?.branch ?? s.branch)}
             {field('PR', pr?.text)}
-            {field('分组', info?.groupName)}
+            {field('分区', s.groupName ?? info?.groupName)}
             {field('简称', info?.name)}
             {field('来源', parent ? parent.title : parentId)}
             {field('权限', info?.permissionMode)}
@@ -872,40 +1161,177 @@ export const register: Register = on => {
       </Box>
     )
 
-    const idleRow = (s: SessionRow) => (isLive(s) ? richRow(s) : compactRow(s))
-    const idleLimit = isSearching ? idle.length : idleShown
+    const sessionRow = (s: SessionRow, depth: number) =>
+      isLive(s) ? richRow(s, depth) : compactRow(s, depth)
     const archivedLimit = isSearching ? archived.length : archivedShown
     const searchTail = isSearching ? `匹配「${query.trim()}」的` : ''
 
+    /** 「需要你」：顶部一行一个的汇总，点标题跳过去；会话本身仍留在它所在的分区里。 */
+    const attentionSummary = attention.length > 0 && (
+      <Box key="attention" flexDirection="column">
+        {sectionTitle('需要你', attention.length, 'warning')}
+        {attention.map(s => (
+          <Box key={`attn:${s.id}`} flexDirection="row" alignItems="center" gap={1} minWidth={0}>
+            {statusDot(s)}
+            <Box flexShrink={1} minWidth={0}>
+              <Button key={`open-attn:${s.id}`} plain onPress={press => openSession($, s, press.surface)}>
+                <Text weight="semibold" wrap="truncate-end">
+                  {s.title}
+                </Text>
+              </Button>
+            </Box>
+            <Box flexShrink={0}>
+              <Text size="caption" color="warning">
+                {attentionText(statusOf(s)!)}
+              </Text>
+            </Box>
+          </Box>
+        ))}
+      </Box>
+    )
+
+    /** 分区改名 / 删除：点分区标题右侧的「⋯」展开；删除要再点一次确认。 */
+    const sectionEditor = (sec: SidebarSection) => {
+      if (editing.kind !== 'section' || editing.id !== sec.id) return null
+      return (
+        <Box key={`section-editor:${sec.id}`} flexDirection="column" gap={1} paddingX={1} borderStyle="round" borderColor="claude">
+          <Input
+            key={`section-name:${sec.id}`}
+            label="名称"
+            value={editing.text}
+            submitLabel="改名"
+            onInput={text => update($, editingAtom, () => ({ ...editing, text }))}
+            onSubmit={text => renameSection($, sec, text)}
+          />
+          {editing.isConfirmingDelete ? (
+            <Box flexDirection="row" gap={1} alignItems="center">
+              <Text size="caption" color="warning" wrap="wrap">
+                会话会移回未分组
+              </Text>
+              <Button key={`section-delete-confirm:${sec.id}`} label="确认删除" variant="primary" onPress={() => deleteSection($, sec)} />
+              <Button
+                key={`section-delete-cancel:${sec.id}`}
+                label="取消"
+                plain
+                onPress={() => update($, editingAtom, () => ({ ...editing, isConfirmingDelete: false }))}
+              />
+            </Box>
+          ) : (
+            <Box flexDirection="row">
+              <Button
+                key={`section-delete:${sec.id}`}
+                label="删除分区"
+                variant="secondary"
+                onPress={() => update($, editingAtom, () => ({ ...editing, isConfirmingDelete: true }))}
+              />
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    /** 一个分区：可折叠的标题，下面是会话（子会话缩进挂在父会话下），按原生设置分时间段。 */
+    const sectionBlock = (sec: SidebarSection) => {
+      const rows = placed.get(sec.id) ?? []
+      // 搜索时不显示没有命中的分区；平时空的自建分区也显示，方便往里移会话
+      if (rows.length === 0 && (isSearching || sec.kind !== 'manual')) return null
+      const isCollapsed = !isSearching && collapsed.includes(sec.id)
+      const isEditing = editing.kind === 'section' && editing.id === sec.id
+      const chunks = isCollapsed ? [] : layoutSection(rows, sec, active, now)
+      const limit = isSearching ? Infinity : (sectionShown[sec.id] ?? LIST_PAGE)
+      let budget = limit
+      const total = chunks.reduce((n, chunk) => n + chunk.nodes.length, 0)
+      return (
+        <Box key={`section:${sec.id}`} flexDirection="column" gap={1}>
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+            <Box flexShrink={1} minWidth={0}>
+              <Button key={`toggle:${sec.id}`} plain onPress={() => toggleCollapsed($, sec.id)}>
+                <Text size="caption" weight="semibold" color={sec.kind === 'pinned' ? 'claude' : undefined} wrap="truncate-end">
+                  {isCollapsed ? '▸' : '▾'} {sectionLabel(sec)}
+                </Text>{' '}
+                <Text size="caption" tabular dimColor>
+                  {rows.length}
+                </Text>
+              </Button>
+            </Box>
+            {sec.kind === 'manual' && (
+              <Button
+                key={`section-menu:${sec.id}`}
+                label={isEditing ? '▴' : '⋯'}
+                plain
+                onPress={() =>
+                  update($, editingAtom, (): Editing =>
+                    isEditing ? NOT_EDITING : { kind: 'section', id: sec.id, text: sec.name, isConfirmingDelete: false },
+                  )
+                }
+              />
+            )}
+          </Box>
+          {sectionEditor(sec)}
+          {!isCollapsed && rows.length === 0 && (
+            <Text size="caption" dimColor>
+              空分区：在会话的「⋯」里移进来
+            </Text>
+          )}
+          {chunks.map(chunk => {
+            const nodes = chunk.nodes.slice(0, Math.max(0, budget))
+            budget -= nodes.length
+            if (nodes.length === 0) return null
+            return (
+              <Box key={`chunk:${sec.id}:${chunk.bucket ?? 'all'}`} flexDirection="column" gap={1}>
+                {chunk.bucket !== undefined && (
+                  <Text size="caption" dimColor>
+                    {BUCKET_LABELS[chunk.bucket]}
+                  </Text>
+                )}
+                {nodes.map(node => sessionRow(node.row, node.depth))}
+              </Box>
+            )
+          })}
+          {moreButton(`more:${sec.id}`, total, limit, () =>
+            update($, sectionShownAtom, shown => ({ ...shown, [sec.id]: (shown[sec.id] ?? LIST_PAGE) + LIST_PAGE })),
+          )}
+        </Box>
+      )
+    }
+
+    const newSection =
+      editing.kind === 'new-section' ? (
+        <Box key="new-section" flexDirection="row" gap={1} alignItems="center">
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
+            <Input
+              key="new-section-name"
+              placeholder="分区名称"
+              value={editing.text}
+              submitLabel="新建"
+              autoFocus
+              onInput={text => update($, editingAtom, (): Editing => ({ kind: 'new-section', text }))}
+              onSubmit={text => createSection($, text)}
+            />
+          </Box>
+          <Button key="new-section-cancel" label="✕" plain onPress={() => update($, editingAtom, () => NOT_EDITING)} />
+        </Box>
+      ) : (
+        <Box key="new-section" flexDirection="row">
+          <Button
+            key="new-section-open"
+            label="＋ 新建分区"
+            plain
+            onPress={() => update($, editingAtom, (): Editing => ({ kind: 'new-section', text: '' }))}
+          />
+        </Box>
+      )
+
     const activeBody = (
       <Box flexDirection="column" gap={1}>
-        {attention.length > 0 && (
-          <Box flexDirection="column" gap={1}>
-            {sectionTitle('需要你', attention.length, 'warning')}
-            {attention.map(richRow)}
-          </Box>
-        )}
-        {working.length > 0 && (
-          <Box flexDirection="column" gap={1}>
-            {sectionTitle('工作中', working.length, 'claude')}
-            {working.map(richRow)}
-          </Box>
-        )}
-        {idle.length > 0 && (
-          <Box flexDirection="column" gap={1}>
-            {sectionTitle('空闲', idle.length)}
-            {idle.slice(0, idleLimit).map(idleRow)}
-            {!isSearching &&
-              moreButton('more-idle', idle.length, idleShown, () =>
-                update($, idleShownAtom, n => n + LIST_PAGE),
-              )}
-          </Box>
-        )}
+        {attentionSummary}
+        {sections.map(sectionBlock)}
         {meta.fetchedAt > 0 && active.length === 0 && (
           <Text size="caption" dimColor>
             近 {RECENT_DAYS} 天没有{searchTail}活跃会话
           </Text>
         )}
+        {!isSearching && newSection}
       </Box>
     )
 

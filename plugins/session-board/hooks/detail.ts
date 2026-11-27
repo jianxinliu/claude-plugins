@@ -33,6 +33,7 @@ export function parseInfo(payload: unknown): SessionInfo | undefined {
     permissionMode: str(payload.permissionMode),
     remoteControlState: str(payload.remoteControlState),
     parentSessionId: str(payload.parentSessionId) ?? str(payload.startedBy),
+    detached: bool(payload.detached),
     name: str(payload.name),
     groupName: isRec(payload.group) ? str(payload.group.name) : str(payload.groupName),
   }

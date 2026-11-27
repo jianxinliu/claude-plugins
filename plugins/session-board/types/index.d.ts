@@ -18,6 +18,13 @@ export type SessionRow = {
   prState?: string
   // 在 app 里打开该会话的 claude:// 深链接；组织关闭了 app 链接时没有
   link?: string
+  // 原生侧边栏里的自定义分组（即分区）；未分组或 app 还没报上来时没有
+  groupId?: string
+  groupName?: string
+  // 原生侧边栏里置顶
+  isPinned?: boolean
+  // 启动它的会话（list_sessions 的 startedBy）；没有时看 info.parentSessionId
+  parentId?: string
   // 运行中的会话每次刷新都取；取不到（空闲、启动中）时沿用上次的读数
   context?: ContextUsage
   // 读数的时间（毫秒）
@@ -41,9 +48,29 @@ export type SessionInfo = {
   permissionMode?: string
   remoteControlState?: string
   parentSessionId?: string
+  // true：子会话已被移到顶层，不再挂在父会话下
+  detached?: boolean
   name?: string
   groupName?: string
 }
+
+/** 原生侧边栏的分区：置顶、未分组和用户建的分区，分组方式和排序沿用原生设置。 */
+export type SidebarSection = {
+  id: string
+  kind: 'pinned' | 'manual' | 'sessions'
+  // 内置分区没有名字
+  name: string
+  groupBy: 'date' | 'state' | 'none'
+  sortBy: 'recency' | 'alpha' | 'created'
+  ascending: boolean
+}
+
+/** 面板里正在编辑的东西：会话改名、分区改名 / 删除确认、新建分区。 */
+export type Editing =
+  | { kind: 'none' }
+  | { kind: 'rename-session'; id: string; text: string }
+  | { kind: 'section'; id: string; text: string; isConfirmingDelete: boolean }
+  | { kind: 'new-section'; text: string }
 
 export type ContextCategory = { name: string; tokens: number }
 
@@ -71,7 +98,12 @@ declare module 'claude-code' {
       expanded: string
       statuses: Shaped<Record<string, SessionStatus>>
       archivedShown: number
-      idleShown: number
+      // 各分区已展开显示的条数
+      sectionShown: Shaped<Record<string, number>>
+      sections: Shaped<SidebarSection[]>
+      // 折叠起来的分区 id，各会话共用（存在 $.store）
+      collapsed: Shaped<string[]>
+      editing: Shaped<Editing>
       query: string
     }
   }

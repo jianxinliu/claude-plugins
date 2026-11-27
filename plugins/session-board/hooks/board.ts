@@ -51,6 +51,10 @@ export function toRow(item: unknown, isSelf: boolean): SessionRow | undefined {
     prNumber: num(item.prNumber),
     prState: str(item.prState),
     link: str(item.link),
+    groupId: isRec(item.group) ? str(item.group.id) : undefined,
+    groupName: isRec(item.group) ? str(item.group.name) : undefined,
+    isPinned: item.pinned === true,
+    parentId: str(item.startedBy),
   }
 }
 
