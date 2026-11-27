@@ -162,6 +162,8 @@ test('details：整张卡是一个无边框的可点元素，折叠时带提示�
   const buttons = await ui.findAll({ type: 'Button' })
   expect(buttons).toHaveLength(1)
   expect(buttons[0]?.props.plain).toBe(true)
+  // 不自己写 label：引擎用按钮里的文字补上，桌面端就能显示提示和预览
+  expect(buttons[0]?.props.label).toContain('已折叠 2 行 · 点击展开')
   expect(buttons[0]?.text).toContain('▶ 推导过程')
   expect(buttons[0]?.text).toContain('已折叠 2 行 · 点击展开')
   expect(buttons[0]?.text).toContain('第一步……')

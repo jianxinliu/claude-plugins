@@ -111,22 +111,20 @@ test('parseStepsSpec：每步要有标题，步数有上限', () => {
 })
 
 for (const surface of ['desktop', 'terminal'] as const) {
-  test(`${surface}：步骤清单编号、命令、复制；点步骤勾掉，计数跟着变`, async ($, on) => {
+  test(`${surface}：步骤清单编号、命令块；点步骤勾掉，计数跟着变；按钮不带 label`, async ($, on) => {
     engineDrawsText(on)
-    const copied: string[] = []
-    on('ui.copy', (_, e) => {
-      copied.push(e.text)
-      return { value: { isCopied: true } }
-    })
-    on('ui.toast', () => ({ value: undefined }))
     const ui = await $.ui.mount({ ...MSG, surface, props: { text: fence('steps', DEPLOY), isFirstOfReply: true } })
 
     expect((await ui.find({ type: 'Text', text: /已完成/ }))?.text).toContain('已完成 0/3')
     expect((await ui.findAll({ type: 'Code' })).map(c => c.props.source)).toEqual(['git pull', 'make image'])
-    expect((await ui.find({ type: 'Button', key: 'check0-1' }))?.text).toContain('2. 构建镜像')
-
-    await ui.press({ key: 'copy0-1' })
-    expect(copied).toEqual(['make image'])
+    // 每步一个可点元素，没有额外的复制按钮（代码块自带复制）
+    const buttons = await ui.findAll({ type: 'Button' })
+    expect(buttons.map(b => b.key)).toEqual(['check0-0', 'check0-1', 'check0-2'])
+    // 不自己写 label：引擎用按钮里的文字补上，桌面端显示的就是编号和标题本身
+    expect(buttons.every(b => !String(b.props.label).includes('完成：'))).toBe(true)
+    expect(buttons[0]?.props.label).toBe(buttons[0]?.text)
+    expect(buttons[1]?.text).toContain('2.')
+    expect(buttons[1]?.text).toContain('构建镜像')
 
     await ui.press({ key: 'check0-0' })
     expect((await ui.find({ type: 'Text', text: /已完成/ }))?.text).toContain('已完成 1/3')

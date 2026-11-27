@@ -156,7 +156,7 @@ export const register: Register = on => {
         },
       )
 
-    // 步骤清单：点编号或标题勾掉这一步；命令单独成块，旁边一个复制。
+    // 步骤清单：点编号或标题勾掉这一步；命令单独成块，用代码块自带的复制。
     const renderSteps = (b: Block, i: number) => {
       const parsed = parseStepsSpec(b.body)
       if (!parsed.ok) {
@@ -182,7 +182,8 @@ export const register: Register = on => {
             const done = open.has(doneId(k))
             return (
               <Box key={`step${i}-${k}`} flexDirection="column" marginTop={1}>
-                <Button key={`check${i}-${k}`} plain label={`${done ? '已完成' : '未完成'}：${k + 1}. ${step.title}`} onPress={() => toggle(doneId(k))}>
+                {/* 不给 label：桌面端有 label 时只画 label 文字，里面带样式的 ✓、划线都不显示。 */}
+                <Button key={`check${i}-${k}`} plain onPress={() => toggle(doneId(k))}>
                   <Text bold color={done ? 'success' : 'suggestion'}>
                     {done ? '✓' : `${k + 1}.`}
                   </Text>
@@ -196,22 +197,10 @@ export const register: Register = on => {
                     <Markdown text={step.detail} dimColor={done} />
                   </Box>
                 )}
+                {/* 代码块自带复制图标，不再另放复制按钮。 */}
                 {step.command !== undefined && (
-                  <Box paddingLeft={3} flexDirection="row" alignItems="flex-start" gap={1}>
-                    <Box flexGrow={1} minWidth={0}>
-                      <Code source={step.command} language={step.lang ?? 'bash'} />
-                    </Box>
-                    <Button
-                      key={`copy${i}-${k}`}
-                      plain
-                      dimColor
-                      label="复制"
-                      onPress={async press => {
-                        const command = step.command ?? ''
-                        const r = await $.ui.copy({ text: command, surface: press.surface })
-                        $.ui.toast(r.isCopied ? `已复制第 ${k + 1} 步的命令` : `复制失败：${r.reason}`)
-                      }}
-                    />
+                  <Box paddingLeft={3}>
+                    <Code source={step.command} language={step.lang ?? 'bash'} />
                   </Box>
                 )}
               </Box>
@@ -270,7 +259,8 @@ export const register: Register = on => {
           marginTop={1}
           marginBottom={1}
         >
-          <Button key={`toggle${i}`} plain label={`${isOpen ? '▼' : '▶'} ${label}`} onPress={() => toggle(id)}>
+          {/* 不给 label：桌面端有 label 时只画 label 文字，提示和预览都不显示。 */}
+          <Button key={`toggle${i}`} plain onPress={() => toggle(id)}>
             <Text bold color="suggestion">
               {isOpen ? '▼' : '▶'} {label}
             </Text>
