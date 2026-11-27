@@ -176,23 +176,16 @@ export function renderCompareSvg(spec: CompareSpec): string {
     const cells: string[] = []
     row.values.forEach((v, i) => {
       const cx = (colX[i] ?? 0) + 14
-      // 数字右对齐，竖着比较时个位、小数点对得齐；差值放在数字左边。文字仍左对齐。
+      // 比较是在同一行里横着做的（每列是一个方案、各行单位不同），所以格子里一律左对齐：
+      // 数字和条形从同一条左边线开始，差值固定靠格子右边，每格位置一致。
       const right = (colX[i] ?? 0) + (colW[i] ?? 120) - 14
-      const isNum = typeof v === 'number'
       const isBest = best.has(i)
       const text = cellTexts[ri]?.[i] ?? ''
-      const cls = isBest ? 't b' : 't'
-      cells.push(
-        isNum
-          ? `<text class="${cls}" x="${f1(right)}" y="${f1(y0 + 22)}" text-anchor="end">${escapeXml(text)}</text>`
-          : `<text class="${cls}" x="${f1(cx)}" y="${f1(y0 + 22)}">${escapeXml(text)}</text>`,
-      )
+      cells.push(`<text class="${isBest ? 't b' : 't'}" x="${f1(cx)}" y="${f1(y0 + 22)}">${escapeXml(text)}</text>`)
       if (rec !== undefined && i !== rec) {
         const d = deltaText(v, row.values[rec] ?? null)
         if (d) {
-          cells.push(
-            `<text class="m small" x="${f1(right - estimateTextWidth(text) - 6)}" y="${f1(y0 + 22)}" text-anchor="end">${escapeXml(d)}</text>`,
-          )
+          cells.push(`<text class="m small" x="${f1(right)}" y="${f1(y0 + 22)}" text-anchor="end">${escapeXml(d)}</text>`)
         }
       }
       // 这一行全是数字时才画条形：长度按本行最大值的比例。
