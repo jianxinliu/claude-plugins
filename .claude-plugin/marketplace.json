@@ -13,6 +13,15 @@
       "name": "lucid",
       "source": "./plugins/lucid",
       "description": "让 AI 回复一眼读懂：高亮框、折叠卡、图表、架构/流程/时序图、对比表、步骤清单"
+    },
+    {
+      "name": "cc-im-bridge",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/jianxinliu/cc-im-bridge.git",
+        "path": "mod/cc-im-bridge"
+      },
+      "description": "把会话接到本地 IM 中转（企微）：收 IM 消息进会话，回复发回 IM；中转服务在 cc-im-bridge 仓库"
     }
   ]
 }
