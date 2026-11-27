@@ -156,7 +156,7 @@ export const register: Register = on => {
         },
       )
 
-    // 步骤清单：点编号或标题勾掉这一步；命令单独成块，用代码块自带的复制。
+    // 步骤清单：放进带边框的卡片和正文分开；每步前面是复选框，一看就知道能点；命令用代码块自带的复制。
     const renderSteps = (b: Block, i: number) => {
       const parsed = parseStepsSpec(b.body)
       if (!parsed.ok) {
@@ -171,21 +171,35 @@ export const register: Register = on => {
       const doneId = (k: number) => `${e.requestId}:${i}:step:${k}`
       const doneCount = steps.filter((_, k) => open.has(doneId(k))).length
       return (
-        <Box key={`steps${i}`} flexDirection="column" marginTop={1} marginBottom={1}>
+        <Box
+          key={`steps${i}`}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor="suggestion"
+          paddingX={1}
+          marginTop={1}
+          marginBottom={1}
+        >
           <Text>
-            {title !== undefined && <Text bold>{title}  </Text>}
+            {title !== undefined && (
+              <Text bold color="suggestion">
+                {title}
+                {'  '}
+              </Text>
+            )}
             <Text dimColor>
-              已完成 {doneCount}/{steps.length} · 点步骤勾选
+              已完成 {doneCount}/{steps.length}
             </Text>
           </Text>
           {steps.map((step, k) => {
             const done = open.has(doneId(k))
             return (
               <Box key={`step${i}-${k}`} flexDirection="column" marginTop={1}>
-                {/* 不给 label：桌面端有 label 时只画 label 文字，里面带样式的 ✓、划线都不显示。 */}
+                {/* 不给 label：桌面端有 label 时只画 label 文字，里面的内容都不显示。
+                    桌面端按钮里只显示文字、不带颜色和划线，所以完成状态靠复选框字符 ☐ / ☑ 表达。 */}
                 <Button key={`check${i}-${k}`} plain onPress={() => toggle(doneId(k))}>
                   <Text bold color={done ? 'success' : 'suggestion'}>
-                    {done ? '✓' : `${k + 1}.`}
+                    {done ? '☑' : '☐'} {k + 1}.
                   </Text>
                   <Text bold={!done} dimColor={done} strikethrough={done}>
                     {' '}

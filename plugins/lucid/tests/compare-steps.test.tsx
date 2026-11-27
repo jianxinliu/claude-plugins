@@ -123,12 +123,15 @@ for (const surface of ['desktop', 'terminal'] as const) {
     // 不自己写 label：引擎用按钮里的文字补上，桌面端显示的就是编号和标题本身
     expect(buttons.every(b => !String(b.props.label).includes('完成：'))).toBe(true)
     expect(buttons[0]?.props.label).toBe(buttons[0]?.text)
-    expect(buttons[1]?.text).toContain('2.')
+    expect(buttons[1]?.text).toContain('☐ 2.')
+    // 整个清单是带边框的卡片
+    const card = (await ui.findAll({ type: 'Box' })).find(b => b.key === 'steps0')
+    expect(card?.props.borderStyle).toBe('round')
     expect(buttons[1]?.text).toContain('构建镜像')
 
     await ui.press({ key: 'check0-0' })
     expect((await ui.find({ type: 'Text', text: /已完成/ }))?.text).toContain('已完成 1/3')
-    expect((await ui.find({ type: 'Button', key: 'check0-0' }))?.text).toContain('✓')
+    expect((await ui.find({ type: 'Button', key: 'check0-0' }))?.text).toContain('☑ 1.')
 
     await ui.press({ key: 'check0-0' })
     expect((await ui.find({ type: 'Text', text: /已完成/ }))?.text).toContain('已完成 0/3')
