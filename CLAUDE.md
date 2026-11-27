@@ -37,6 +37,7 @@ claude plugin validate .
 - **桌面端的 `Svg` 只给 `width` 会被默认限高约 190 像素**，宽图整体被压小；`width` 和 `height` 要一起给（lucid 实测，2026-11-27）。
 - **`prompt.compose` 钩子会被内置的 `cc-plugin-sec-default` 跳过**，mod 改不了系统提示；要教模型格式，放进插件自带的技能（`skills/<名字>/SKILL.md`）。
 - **只有 `Button` 和 `Markdown` 里的链接能响应点击**，`Box` 不行。桌面端的 `plain` Button 画成无边框文字，可以把标题、提示、预览都放进去当整块可点区域。
+- **桌面端的 `Button` 设了 `label` 就只画 label 文字**，里面带样式的 `Text` 不显示（lucid 实测）；要显示里面的内容就别写 `label`，引擎会用里面的文字补上。`Code` 代码块自带复制图标。
 - `e.viewport.columns` 是字符列数，不是像素；桌面端一列约 8 CSS 像素（lucid 用截图里正文字号核对过）。更多见 `plugins/lucid/README.md` 的「已踩过的坑」。
 
 ## 发布前
