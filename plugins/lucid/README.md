@@ -13,6 +13,16 @@
 
 写法和使用时机在 [skills/blocks/SKILL.md](skills/blocks/SKILL.md)，模型需要时加载（技能名 `lucid:blocks`）。
 
+## 常驻写作规则
+
+[rules/reply-style.md](rules/reply-style.md) 是 9 行通用写作规则，并告诉模型什么时候加载 `lucid:blocks`。插件改不了系统提示，所以要在全局 `~/.claude/CLAUDE.md` 里加一行引用，每个会话都会带上（约 400 字）：
+
+```markdown
+回复写法按 @~/workspace/claude-desktop-plugins/plugins/lucid/rules/reply-style.md
+```
+
+规则文件只放「每条回复都用得上」的规则；各组件的写法细节留在技能里，用到时才加载，以节省上下文。
+
 ## 设计依据
 
 每个组件对应一条有实证的阅读理解规则，详见 [docs/research-内容呈现与理解.md](docs/research-内容呈现与理解.md)：

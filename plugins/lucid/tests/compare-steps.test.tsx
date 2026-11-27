@@ -67,7 +67,10 @@ test('对比表 SVG：推荐列有底色和「推荐」标记，最优值加粗�
   expect(svg).toContain('>80</text>')
   expect(svg.match(/class="bar best"/g)?.length).toBe(2)
   expect(svg.match(/class="bar"/g)?.length).toBe(4)
-  expect(svg).toContain('>-50%</text>')
+  // 数字右对齐、差值紧挨在数字左边；文字仍左对齐
+  expect(svg).toMatch(/text-anchor="end">80<\/text>/)
+  expect(svg).toMatch(/text-anchor="end">-50%<\/text>/)
+  expect(svg).not.toMatch(/text-anchor="end">支持<\/text>/)
   expect(svg).toContain('越低越好')
 })
 

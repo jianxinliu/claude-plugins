@@ -109,6 +109,7 @@ Use a diagram when the answer is about structure, order or who-talks-to-whom; a 
 
 ## General
 
+- Use a block only where it makes the point faster to grasp, never to make a reply look thorough; formatting raises how trustworthy a reply feels without raising understanding (R11, R13). Most replies need none.
 - Lead with the answer (R1); add headings only when the reply runs past ~3 paragraphs (R2).
 - Lists for parallel items and steps; connected prose with "because / so / but" for reasoning (R4).
 - Never put these blocks inside another code block: they would be drawn instead of shown. To show the syntax itself, use a `~~~` fence around it.

@@ -1,6 +1,6 @@
 {
   "name": "lucid",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "让 AI 回复一眼读懂：高亮框、折叠卡、图表、架构/流程/时序图、对比表、步骤清单，图可放大并保存为 PNG/SVG",
   "types": "./types/index.d.ts"
 }
