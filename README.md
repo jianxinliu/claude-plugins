@@ -5,7 +5,7 @@
 | 插件 | 说明 |
 | --- | --- |
 | [session-board](plugins/session-board/README.md) | 侧边栏会话面板：近两周会话、运行中会话的上下文用量、已归档可恢复 |
-| [lucid](plugins/lucid/README.md) | 回复里的高亮框、折叠卡、图表、架构图 / 流程图 / 时序图，图可放大、保存为 PNG/SVG |
+| [lucid](plugins/lucid/README.md) | 回复里的高亮框、折叠卡、图表、架构图 / 流程图 / 时序图、对比表、步骤清单，图可放大、保存为 PNG/SVG |
 
 ## 安装
 

@@ -1,6 +1,6 @@
 ---
 name: blocks
-description: Reply blocks the desktop, VS Code and mobile clients render — a boxed callout for what the person must notice or decide, a collapsible details section, a real line/bar chart, and architecture / flow / sequence diagrams. Load before writing any reply that has a conclusion the person must not miss, a decision or risk for them, a long derivation they may skip, numbers with a trend or comparison (4+ points), or a system's structure, a process with steps or branches, or a request flow between parties.
+description: Reply blocks the desktop, VS Code and mobile clients render — a boxed callout for what the person must notice or decide, a collapsible details section, a real line/bar chart, architecture / flow / sequence diagrams, a comparison table of options, and a step-by-step checklist with copyable commands. Load before writing any reply that has a conclusion the person must not miss, a decision or risk for them, a long derivation they may skip, numbers with a trend or comparison (4+ points), a system's structure, a process with steps or branches, a request flow between parties, a choice between 2–6 options, or steps the person will carry out.
 ---
 
 # Reply blocks
@@ -84,6 +84,28 @@ Sequence (`"type": "sequence"`) — who calls whom, in order:
 - `autonumber: true` numbers the messages so the prose can refer to "step 3".
 
 Use a diagram when the answer is about structure, order or who-talks-to-whom; a list of steps with no branches reads fine as a numbered list (R9). Explain in prose what to look at, not every box.
+
+## ```compare — compare options side by side
+
+```compare
+{"title": "消息队列选型：推荐 Kafka", "columns": ["Kafka", "RabbitMQ", "Redis Stream"], "recommend": "Kafka", "rows": [{"label": "吞吐（万条/秒）", "values": [80, 4.5, 10], "better": "higher"}, {"label": "P99 延迟", "values": [12, 6, 3], "unit": "ms", "better": "lower"}, {"label": "消息回溯", "values": ["支持", "不支持", "有限"]}]}
+```
+
+- `columns`: 2–6 option names. `recommend`: the option you recommend, by name or 0-based index; its column is tinted and labelled.
+- `rows`: up to 20 `{"label", "values", "unit"?, "better"?}`; `values` has one entry per column — a number, a short text, or `null`.
+- `better`: `"higher"` or `"lower"` on numeric rows marks each row's best value (bold, accent bar). Leave it out where neither is better.
+- Numeric rows get in-cell bars and, with `recommend`, each other option's difference from the recommended one in %.
+- Keep the reasoning for the recommendation in prose next to the table; the table shows the evidence. Use it for 2+ options compared on 3+ criteria; for two options on one number, a sentence is enough.
+
+## ```steps — steps the person will carry out
+
+```steps
+{"title": "部署到测试环境", "steps": [{"title": "拉取最新代码", "command": "git pull"}, {"title": "构建镜像", "command": "make image", "detail": "约 3 分钟"}, {"title": "确认健康检查", "detail": "打开 `/healthz` 应返回 200"}]}
+```
+
+- `steps`: up to 30 `{"title", "detail"?, "command"?, "lang"?}`. One action per step; `title` is the action, `detail` (markdown) the expected result or a caution.
+- `command`: one command block the person copies with one click; `lang` defaults to `bash`.
+- The person ticks steps off as they go. Use it for procedures the person runs themselves; for steps you run yourself, just report what you did.
 
 ## General
 

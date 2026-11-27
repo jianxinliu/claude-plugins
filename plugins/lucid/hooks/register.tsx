@@ -4,9 +4,11 @@ import { splitBlocks } from './blocks'
 import type { Segment } from './blocks'
 import { CALLOUTS, parseCalloutInfo } from './callout'
 import { chartAlt, DEFAULT_WIDTH, parseChartSpec, renderChartSvg } from './chart'
+import { compareAlt, compareMarkdown, parseCompareSpec, renderCompareSvg } from './compare'
 import { diagramAlt, parseDiagramSpec, renderDiagramSvg } from './diagram'
 import { saveImage, svgSize } from './export'
 import type { SaveFormat, SaveHost } from './export'
+import { parseStepsSpec } from './steps'
 import type { ExpandedIds } from '../types'
 
 // 各代码块的写法在 skills/blocks/SKILL.md：模型要用时加载它，这里只负责画。
@@ -27,7 +29,7 @@ export const register: Register = on => {
     if (e.props.isSummary) return next(e)
     const segments = splitBlocks(e.props.text)
     if (!segments.some(s => s.kind === 'block')) return next(e)
-    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
+    const { Box, Button, Code, Markdown, Text } = $.ui.resolve(e)
     const open = new Set(await read($, expanded))
     const host: SaveHost = {
       home: () => $.env.get('HOME'),
@@ -57,9 +59,16 @@ export const register: Register = on => {
     type Figure = { svg: string; alt: string; title?: string; width: number } | { error: string }
 
     // 把图（图表或图示）画进回复：外框按版面宽度占 80%（放大后占满），悬停时右上角出现工具栏。
-    const renderFigure = (b: Block, i: number, kindLabel: string, build: (isZoomed: boolean) => Figure) => {
+    // terminalText：终端画不了 SVG 时的文字版；不给就显示原始 JSON。
+    const renderFigure = (
+      b: Block,
+      i: number,
+      kindLabel: string,
+      build: (isZoomed: boolean) => Figure,
+      terminalText?: () => string | undefined,
+    ) => {
       // 终端画不了 SVG，照原样显示 JSON 代码块。
-      if (e.surface === 'terminal') return <Markdown key={`raw${i}`} text={b.raw} />
+      if (e.surface === 'terminal') return <Markdown key={`raw${i}`} text={terminalText?.() ?? b.raw} />
       const { Svg } = $.ui.resolve(e)
       const zoomId = `${e.requestId}:${i}:zoom`
       const isZoomed = open.has(zoomId)
@@ -123,16 +132,101 @@ export const register: Register = on => {
         return { svg, alt: chartAlt(parsed.spec), title: parsed.spec.title, width }
       })
 
+    // 按内容排版、有天然宽度的图（图示、对比表）：平时按原大显示（太宽才缩），放大时撑满版面。
+    const naturalWidth = (svg: string, isZoomed: boolean) => {
+      const natural = svgSize(svg).width
+      const limit = slotWidth === undefined ? undefined : slotWidth * (isZoomed ? 1 : INLINE_SHARE)
+      return isZoomed && limit !== undefined ? Math.max(limit, natural) : Math.min(limit ?? natural, natural)
+    }
+
+    const renderCompare = (b: Block, i: number) =>
+      renderFigure(
+        b,
+        i,
+        '对比表',
+        isZoomed => {
+          const parsed = parseCompareSpec(b.body)
+          if (!parsed.ok) return { error: parsed.error }
+          const svg = renderCompareSvg(parsed.spec)
+          return { svg, alt: compareAlt(parsed.spec), title: parsed.spec.title, width: naturalWidth(svg, isZoomed) }
+        },
+        () => {
+          const parsed = parseCompareSpec(b.body)
+          return parsed.ok ? compareMarkdown(parsed.spec) : undefined
+        },
+      )
+
+    // 步骤清单：点编号或标题勾掉这一步；命令单独成块，旁边一个复制。
+    const renderSteps = (b: Block, i: number) => {
+      const parsed = parseStepsSpec(b.body)
+      if (!parsed.ok) {
+        return (
+          <Box key={`err${i}`} flexDirection="column">
+            <Markdown text={b.raw} />
+            <Text dimColor>步骤清单未渲染：{parsed.error}</Text>
+          </Box>
+        )
+      }
+      const { title, steps } = parsed.spec
+      const doneId = (k: number) => `${e.requestId}:${i}:step:${k}`
+      const doneCount = steps.filter((_, k) => open.has(doneId(k))).length
+      return (
+        <Box key={`steps${i}`} flexDirection="column" marginTop={1} marginBottom={1}>
+          <Text>
+            {title !== undefined && <Text bold>{title}  </Text>}
+            <Text dimColor>
+              已完成 {doneCount}/{steps.length} · 点步骤勾选
+            </Text>
+          </Text>
+          {steps.map((step, k) => {
+            const done = open.has(doneId(k))
+            return (
+              <Box key={`step${i}-${k}`} flexDirection="column" marginTop={1}>
+                <Button key={`check${i}-${k}`} plain label={`${done ? '已完成' : '未完成'}：${k + 1}. ${step.title}`} onPress={() => toggle(doneId(k))}>
+                  <Text bold color={done ? 'success' : 'suggestion'}>
+                    {done ? '✓' : `${k + 1}.`}
+                  </Text>
+                  <Text bold={!done} dimColor={done} strikethrough={done}>
+                    {' '}
+                    {step.title}
+                  </Text>
+                </Button>
+                {step.detail !== undefined && (
+                  <Box paddingLeft={3}>
+                    <Markdown text={step.detail} dimColor={done} />
+                  </Box>
+                )}
+                {step.command !== undefined && (
+                  <Box paddingLeft={3} flexDirection="row" alignItems="flex-start" gap={1}>
+                    <Box flexGrow={1} minWidth={0}>
+                      <Code source={step.command} language={step.lang ?? 'bash'} />
+                    </Box>
+                    <Button
+                      key={`copy${i}-${k}`}
+                      plain
+                      dimColor
+                      label="复制"
+                      onPress={async press => {
+                        const command = step.command ?? ''
+                        const r = await $.ui.copy({ text: command, surface: press.surface })
+                        $.ui.toast(r.isCopied ? `已复制第 ${k + 1} 步的命令` : `复制失败：${r.reason}`)
+                      }}
+                    />
+                  </Box>
+                )}
+              </Box>
+            )
+          })}
+        </Box>
+      )
+    }
+
     const renderDiagram = (b: Block, i: number) =>
       renderFigure(b, i, '图示', isZoomed => {
         const parsed = parseDiagramSpec(b.body)
         if (!parsed.ok) return { error: parsed.error }
         const svg = renderDiagramSvg(parsed.spec)
-        const natural = svgSize(svg).width
-        // 图示按内容排版，有自己的天然宽度：平时按原大显示（太宽才缩），放大时撑满版面。
-        const limit = slotWidth === undefined ? undefined : slotWidth * (isZoomed ? 1 : INLINE_SHARE)
-        const width = isZoomed && limit !== undefined ? Math.max(limit, natural) : Math.min(limit ?? natural, natural)
-        return { svg, alt: diagramAlt(parsed.spec), title: parsed.spec.title, width }
+        return { svg, alt: diagramAlt(parsed.spec), title: parsed.spec.title, width: naturalWidth(svg, isZoomed) }
       })
 
     const renderCallout = (b: Block, i: number) => {
@@ -207,6 +301,10 @@ export const register: Register = on => {
         children.push(renderChart(seg, i))
       } else if (seg.lang === 'diagram') {
         children.push(renderDiagram(seg, i))
+      } else if (seg.lang === 'compare') {
+        children.push(renderCompare(seg, i))
+      } else if (seg.lang === 'steps') {
+        children.push(renderSteps(seg, i))
       } else if (seg.lang === 'callout') {
         children.push(renderCallout(seg, i))
       } else {
