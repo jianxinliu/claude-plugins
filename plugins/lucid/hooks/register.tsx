@@ -1,0 +1,219 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+import { splitBlocks } from './blocks'
+import type { Segment } from './blocks'
+import { CALLOUTS, parseCalloutInfo } from './callout'
+import { chartAlt, DEFAULT_WIDTH, parseChartSpec, renderChartSvg } from './chart'
+import { diagramAlt, parseDiagramSpec, renderDiagramSvg } from './diagram'
+import { saveImage, svgSize } from './export'
+import type { SaveFormat, SaveHost } from './export'
+import type { ExpandedIds } from '../types'
+
+// 各代码块的写法在 skills/blocks/SKILL.md：模型要用时加载它，这里只负责画。
+
+const MAX_EXPANDED = 300
+// 客户端只报版面有几列字符宽，不报像素。按一列约 8 CSS 像素估算画布宽度，让图按真实宽度排版、
+// 字号不随缩放变形。2026-11-27 在桌面端用截图里正文的字号核对过，这个系数基本准确。
+const PX_PER_COLUMN = 8
+const INLINE_SHARE = 0.8
+const expanded = atom({ plugin: 'lucid', key: 'expanded' } as const, [] as ExpandedIds, {
+  shape: 'expanded-1',
+})
+
+type Block = Extract<Segment, { kind: 'block' }>
+
+export const register: Register = on => {
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    if (e.props.isSummary) return next(e)
+    const segments = splitBlocks(e.props.text)
+    if (!segments.some(s => s.kind === 'block')) return next(e)
+    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
+    const open = new Set(await read($, expanded))
+    const host: SaveHost = {
+      home: () => $.env.get('HOME'),
+      fs: { write: (path, text) => $.fs.write(path, text) },
+      process: { run: (argv, init) => $.process.run(argv, init) },
+    }
+
+    const toggle = (id: string) =>
+      update($, expanded, list =>
+        list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-MAX_EXPANDED),
+      )
+
+    const save = async (svg: string, format: SaveFormat, title: string | undefined) => {
+      try {
+        const path = await saveImage(host, svg, format, title)
+        await $.process.run(['open', '-R', path])
+        $.ui.toast(`已保存：${path}`)
+      } catch (err) {
+        $.ui.toast(`保存失败：${(err as Error).message}`)
+      }
+    }
+
+    // 版面宽度估算；客户端没量过尺寸时按默认宽度画。
+    const columns = e.viewport?.columns
+    const slotWidth = columns === undefined ? undefined : columns * PX_PER_COLUMN
+
+    type Figure = { svg: string; alt: string; title?: string; width: number } | { error: string }
+
+    // 把图（图表或图示）画进回复：外框按版面宽度占 80%（放大后占满），悬停时右上角出现工具栏。
+    const renderFigure = (b: Block, i: number, kindLabel: string, build: (isZoomed: boolean) => Figure) => {
+      // 终端画不了 SVG，照原样显示 JSON 代码块。
+      if (e.surface === 'terminal') return <Markdown key={`raw${i}`} text={b.raw} />
+      const { Svg } = $.ui.resolve(e)
+      const zoomId = `${e.requestId}:${i}:zoom`
+      const isZoomed = open.has(zoomId)
+      let figure: Figure
+      try {
+        figure = build(isZoomed)
+      } catch (err) {
+        figure = { error: (err as Error).message }
+      }
+      if ('error' in figure) {
+        // 画不出来时把原始代码块和原因一起给出，方便看清模型写错了什么。
+        return (
+          <Box key={`err${i}`} flexDirection="column">
+            <Markdown text={b.raw} />
+            <Text dimColor>
+              {kindLabel}未渲染：{figure.error}
+            </Text>
+          </Box>
+        )
+      }
+      const { svg, title } = figure
+      // 桌面端对只给宽度的 SVG 默认限高约 190 像素，宽图会被整体压小；按显示宽度等比算出高度一并给出。
+      const natural = svgSize(svg)
+      const displayHeight = Math.round((natural.height * figure.width) / natural.width)
+      // 手机上没有悬停，也没有本机的下载目录，不放工具栏。
+      const canSave = e.surface !== 'mobile'
+      // 外层占满一行、内容居中；内层按图的大小收缩，悬停工具栏就贴在图的右上角。
+      return (
+        <Box key={`figure${i}`} flexDirection="row" justifyContent="center" width="100%" marginTop={1} marginBottom={1}>
+        <Box key={`chart${i}`} flexDirection="column" position="relative">
+          <Svg source={svg} alt={figure.alt} width={Math.round(figure.width)} height={displayHeight} isInteractive />
+          {canSave && (
+            <Box position="absolute" top={0} right={0} flexDirection="row" gap={1} display="none" hover={{ display: 'flex' }}>
+              <Button key={`zoom${i}`} dimColor label={isZoomed ? '还原' : '放大'} onPress={() => toggle(zoomId)} />
+              <Button key={`png${i}`} dimColor label="保存 PNG" onPress={() => save(svg, 'png', title)} />
+              <Button key={`svg${i}`} dimColor label="保存 SVG" onPress={() => save(svg, 'svg', title)} />
+              <Button
+                key={`src${i}`}
+                dimColor
+                label="复制源码"
+                onPress={async press => {
+                  const r = await $.ui.copy({ text: b.raw, surface: press.surface })
+                  $.ui.toast(r.isCopied ? `已复制${kindLabel}源码` : `复制失败：${r.reason}`)
+                }}
+              />
+            </Box>
+          )}
+        </Box>
+        </Box>
+      )
+    }
+
+    const renderChart = (b: Block, i: number) =>
+      renderFigure(b, i, '图表', isZoomed => {
+        const parsed = parseChartSpec(b.body)
+        if (!parsed.ok) return { error: parsed.error }
+        const share = isZoomed ? 1 : INLINE_SHARE
+        // 图表按版面宽度重新排版：宽出来的是绘图区，字号不变。
+        const width = slotWidth === undefined ? DEFAULT_WIDTH : slotWidth * share
+        const svg = renderChartSvg(parsed.spec, { width, heightRatio: isZoomed ? 0.5 : 0.42 })
+        return { svg, alt: chartAlt(parsed.spec), title: parsed.spec.title, width }
+      })
+
+    const renderDiagram = (b: Block, i: number) =>
+      renderFigure(b, i, '图示', isZoomed => {
+        const parsed = parseDiagramSpec(b.body)
+        if (!parsed.ok) return { error: parsed.error }
+        const svg = renderDiagramSvg(parsed.spec)
+        const natural = svgSize(svg).width
+        // 图示按内容排版，有自己的天然宽度：平时按原大显示（太宽才缩），放大时撑满版面。
+        const limit = slotWidth === undefined ? undefined : slotWidth * (isZoomed ? 1 : INLINE_SHARE)
+        const width = isZoomed && limit !== undefined ? Math.max(limit, natural) : Math.min(limit ?? natural, natural)
+        return { svg, alt: diagramAlt(parsed.spec), title: parsed.spec.title, width }
+      })
+
+    const renderCallout = (b: Block, i: number) => {
+      const { kind, title } = parseCalloutInfo(b.info)
+      const style = CALLOUTS[kind]
+      return (
+        <Box
+          key={`callout${i}`}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={style.color}
+          paddingX={1}
+          marginTop={1}
+          marginBottom={1}
+        >
+          <Text bold color={style.color}>
+            {style.icon} {title ?? style.label}
+          </Text>
+          {b.body.trim() !== '' && <Markdown text={b.body.trim()} />}
+        </Box>
+      )
+    }
+
+    // 折叠卡：整张卡片的文字区都可以点（标题、提示、预览同在一个无边框的可点元素里），不放单独的按钮。
+    // 展开后只有标题行可点收起，正文留给选中、复制和点链接。
+    const renderDetails = (b: Block, i: number) => {
+      const id = `${e.requestId}:${i}`
+      const isOpen = open.has(id)
+      const label = b.info || '详情'
+      const body = b.body.trim()
+      const lines = body === '' ? [] : body.split('\n')
+      const preview = lines.find(l => l.trim() !== '')?.trim().replace(/^[-*>#\d.\s]+/, '')
+      const hint = isOpen ? '点击收起' : `已折叠 ${lines.length} 行 · 点击展开`
+      return (
+        <Box
+          key={`details${i}`}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor="suggestion"
+          paddingX={1}
+          marginTop={1}
+          marginBottom={1}
+        >
+          <Button key={`toggle${i}`} plain label={`${isOpen ? '▼' : '▶'} ${label}`} onPress={() => toggle(id)}>
+            <Text bold color="suggestion">
+              {isOpen ? '▼' : '▶'} {label}
+            </Text>
+            <Text dimColor>
+              {'  '}
+              {hint}
+            </Text>
+            {!isOpen && preview !== undefined && <Text dimColor>{`\n${preview}`}</Text>}
+          </Button>
+          {isOpen && body !== '' && <Markdown text={body} />}
+        </Box>
+      )
+    }
+
+    const children = []
+    // 开头那段文字仍交给引擎画，保留回复开头的圆点和原有排版。
+    const first = segments[0]
+    const engineDrawsFirst = first?.kind === 'text' && first.text.trim() !== ''
+    if (engineDrawsFirst) {
+      children.push(await next({ ...e, props: { ...e.props, text: first.text.trimEnd() } }))
+    }
+    // 序号按整条消息里的位置取，展开状态和按钮 key 不随开头文字的有无而变。
+    segments.forEach((seg, i) => {
+      if (i === 0 && engineDrawsFirst) return
+      if (seg.kind === 'text') {
+        if (seg.text.trim() !== '') children.push(<Markdown key={`md${i}`} text={seg.text.trim()} />)
+      } else if (seg.lang === 'chart') {
+        children.push(renderChart(seg, i))
+      } else if (seg.lang === 'diagram') {
+        children.push(renderDiagram(seg, i))
+      } else if (seg.lang === 'callout') {
+        children.push(renderCallout(seg, i))
+      } else {
+        children.push(renderDetails(seg, i))
+      }
+    })
+
+    return <Box flexDirection="column">{children}</Box>
+  })
+}

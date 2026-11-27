@@ -34,6 +34,11 @@ claude plugin validate .
 - Box 的 `width` 只接受整数或整数百分比（`"33%"`），`"33.33%"` 会让整棵树被拒；没有 `flexBasis`。可收缩的行要加 `minWidth={0}`，否则长文字会把右侧内容挤出面板。
 - `$.store` 在会话之间保留（类型文档写明），适合放上次的上下文读数这类数据；`$.state` 只属于当前会话。同时运行的几个会话之间，写入能不能马上被对方读到，还没实测。
 
+- **桌面端的 `Svg` 只给 `width` 会被默认限高约 190 像素**，宽图整体被压小；`width` 和 `height` 要一起给（lucid 实测，2026-11-27）。
+- **`prompt.compose` 钩子会被内置的 `cc-plugin-sec-default` 跳过**，mod 改不了系统提示；要教模型格式，放进插件自带的技能（`skills/<名字>/SKILL.md`）。
+- **只有 `Button` 和 `Markdown` 里的链接能响应点击**，`Box` 不行。桌面端的 `plain` Button 画成无边框文字，可以把标题、提示、预览都放进去当整块可点区域。
+- `e.viewport.columns` 是字符列数，不是像素；桌面端一列约 8 CSS 像素（lucid 用截图里正文字号核对过）。更多见 `plugins/lucid/README.md` 的「已踩过的坑」。
+
 ## 发布前
 
 插件一旦 `--scope user` 安装，之后新开的会话都会加载它。凡是会定时调用工具、写文件、发请求的改动，先在开发 mod（dev-mods）里跑一个刷新周期，确认没有副作用（例如看 `tool-results` 目录有没有新文件），再装到全局。

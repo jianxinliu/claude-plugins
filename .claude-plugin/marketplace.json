@@ -1,11 +1,18 @@
 {
   "name": "claude-desktop-plugins",
-  "owner": { "name": "local" },
+  "owner": {
+    "name": "local"
+  },
   "plugins": [
     {
       "name": "session-board",
       "source": "./plugins/session-board",
       "description": "侧边栏会话面板：近两周会话、上下文用量、已归档可恢复"
+    },
+    {
+      "name": "lucid",
+      "source": "./plugins/lucid",
+      "description": "让 AI 回复一眼读懂：高亮框、折叠卡、图表、架构图 / 流程图 / 时序图，图可放大并保存"
     }
   ]
 }
