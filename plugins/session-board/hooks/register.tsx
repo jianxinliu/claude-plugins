@@ -18,7 +18,6 @@ import {
   TOOL_UNARCHIVE,
   TOOL_USAGE,
   applyMemo,
-  baseName,
   contextBarSvg,
   contextColor,
   formatAgo,
@@ -51,7 +50,9 @@ import {
 } from './detail'
 import {
   BUCKET_LABELS,
-  PINNED_ID,
+  type SectionChunk,
+  buildTree,
+  withDescendants,
   SIDEBAR_SERVER,
   TOOL_CREATE_SECTION,
   TOOL_DELETE_SECTION,
@@ -85,8 +86,6 @@ const LIST_LIMITS = [100, 50] as const
 const INFO_BATCH = 15
 // 每个分区、已归档每次显示的条数
 const LIST_PAGE = 20
-// 面板窄于这个列数时隐藏项目、分支和 PR
-const NARROW_COLUMNS = 44
 // $.store 的键：各会话最后一次上下文读数；各会话的 get_session 详情
 const MEMO_KEY = 'context-memo'
 const INFO_KEY = 'session-info'
@@ -102,6 +101,8 @@ const STATUS_PREFIX = 'status:'
 const DONE_FRESH_MS = 60 * 60_000
 // 快照格式变了就换版本号，旧快照直接丢弃
 const SNAPSHOT_VERSION = 2
+// 「进行中」分组的 id，折叠状态和分区一起存
+const IN_PROGRESS_ID = 'in-progress'
 // 「工作中」状态点的颜色（Claude 橙）
 const WORKING_COLOR = '#d97757'
 
@@ -606,9 +607,6 @@ type Tab = 'active' | 'archived'
 // 标签下的指示线：当前栏是橙色实线，其余是浅灰细线
 const TAB_LINE_ACTIVE =
   '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="4" viewBox="0 0 1000 4" preserveAspectRatio="none"><rect width="1000" height="4" rx="2" fill="#d97757"/></svg>'
-// 分区之间的分隔线，比标签下的线更淡
-const SECTION_LINE =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="2" viewBox="0 0 1000 2" preserveAspectRatio="none"><rect y="1" width="1000" height="1" fill="#8e8e93" fill-opacity="0.2"/></svg>'
 const TAB_LINE =
   '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="4" viewBox="0 0 1000 4" preserveAspectRatio="none"><rect y="3" width="1000" height="1" fill="#8e8e93" fill-opacity="0.25"/></svg>'
 
@@ -705,7 +703,6 @@ export const register: Register = on => {
     const tab = await read($, tabAtom)
     const expanded = await read($, expandedAtom)
     const statuses = await read($, statusesAtom)
-    const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
 
     const now = meta.fetchedAt
     const visible = sessions
@@ -734,7 +731,12 @@ export const register: Register = on => {
     // 还没取到分区列表（旧快照、首次加载）时按会话上的分组拼出
     const sections = storedSections.length > 0 ? storedSections : sectionsFromRows(sessions)
     const manualSections = sections.filter(sec => sec.kind === 'manual')
-    const placed = placeInSections(active, sections)
+    // 需要你、工作中的会话排在最前（「进行中」），不再出现在它们的分区里；其余按分区放
+    // 子会话跟着父会话进来，嵌套不被拆散
+    const inProgress = withDescendants([...attention, ...working], active)
+    const inProgressIds = new Set(inProgress.map(s => s.id))
+    const settled = active.filter(s => !inProgressIds.has(s.id))
+    const placed = placeInSections(settled, sections)
 
     if (e.props.placement === 'widget') {
       const peak = Math.max(0, ...visible.filter(isLive).map(s => s.context?.percentUsed ?? 0))
@@ -753,31 +755,42 @@ export const register: Register = on => {
           : `通知：${status.text ?? ''}`
 
     /** 点标题在 app 里切到该会话。 */
-    const titleText = (s: SessionRow, isBold: boolean) => (
-      <Button key={`open:${s.id}`} plain onPress={press => openSession($, s, press.surface)}>
-        <Text weight={isBold ? 'semibold' : 'regular'} dimColor={s.isArchived} wrap="truncate-end">
-          {s.title}
-        </Text>
+    // 桌面端按钮里的 Text 样式不生效，只能靠按钮自己的 dimColor 区分
+    const titleText = (s: SessionRow) => (
+      <Button
+        key={`open:${s.id}`}
+        plain
+        dimColor={s.isArchived}
+        onPress={press => openSession($, s, press.surface)}
+      >
+        <Text wrap="truncate-end">{s.title}</Text>
       </Button>
     )
 
+    /** 行首的状态点：需要你琥珀、工作中橙色（都会动）、进程在跑绿色，已停止不画；占固定宽度让标题对齐。 */
     const statusDot = (s: SessionRow) => {
-      if (needsYou(s)) {
-        return Svg ? (
-          <Svg source={pulseDotSvg(ATTENTION_COLOR)} alt="需要你" width={12} height={12} />
+      const dot = needsYou(s) ? (
+        Svg ? (
+          <Svg source={pulseDotSvg(ATTENTION_COLOR)} alt="需要你" width={10} height={10} />
         ) : (
           <Text color="warning">!</Text>
         )
-      }
-      if (isBusy(s)) {
-        return Svg ? (
-          <Svg source={pulseDotSvg(WORKING_COLOR)} alt="工作中" width={12} height={12} />
+      ) : isBusy(s) ? (
+        Svg ? (
+          <Svg source={pulseDotSvg(WORKING_COLOR)} alt="工作中" width={10} height={10} />
         ) : (
           <Text color="claude">●</Text>
         )
-      }
-      if (isLive(s)) return <Text color="success">●</Text>
-      return <Text color={s.isArchived ? 'inactive' : 'subtle'}>○</Text>
+      ) : isLive(s) ? (
+        <Text size="caption" color="success">
+          ●
+        </Text>
+      ) : null
+      return (
+        <Box width={2} flexShrink={0} alignItems="center" justifyContent="center">
+          {dot}
+        </Box>
+      )
     }
 
     const contextBar = (ctx: ContextUsage, isStale: boolean) => {
@@ -801,15 +814,6 @@ export const register: Register = on => {
       )
     }
 
-    const modelLine = (s: SessionRow) =>
-      [
-        isNarrow ? undefined : baseName(s.cwd),
-        shortModel(s.info?.model),
-        effortLabel(s.info?.effort),
-      ]
-        .filter(Boolean)
-        .join(' · ')
-
     // 子会话行首的连接符，跟在父会话下面
     const childMark = (
       <Text size="caption" dimColor>
@@ -817,123 +821,68 @@ export const register: Register = on => {
       </Text>
     )
 
-    /** 两行样式：进程还在的会话。需要你的行加琥珀色边框和一行说明。 */
-    const richRow = (s: SessionRow, depth = 0) => {
-      const pr = prBadge(s)
+    /** 行尾的简短状态：需要你说明在等什么，否则回合刚结束的标「待回复」。 */
+    const rowBadge = (s: SessionRow) => {
       const status = statusOf(s)
-      const isAttention = needsYou(s)
+      if (needsYou(s) && status) {
+        return (
+          <Text size="caption" color="warning" wrap="truncate-end">
+            {attentionText(status)}
+          </Text>
+        )
+      }
+      if (awaitsReply(s)) {
+        return (
+          <Text size="caption" color="suggestion">
+            待回复
+          </Text>
+        )
+      }
+      return null
+    }
+
+    /**
+     * 一行一个会话，和原生侧边栏一样：状态点、标题，行尾是状态说明、时间和「⋯」。
+     * 上下文用量过半才在行尾标出；模型、PR、用量条等都在「⋯」展开的详情里。
+     */
+    const sessionRow = (s: SessionRow, depth = 0) => {
+      const ctx = s.context
+      const isContextHigh = ctx !== undefined && isLive(s) && contextColor(ctx) !== 'success'
       return (
-        <Box
-          key={`row:${s.id}`}
-          flexDirection="column"
-          borderStyle={isAttention ? 'round' : undefined}
-          borderColor={isAttention ? 'warning' : undefined}
-          paddingX={isAttention ? 1 : 0}
-          marginLeft={depth * 2}
-        >
+        <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+            <Box flexDirection="row" alignItems="center" flexShrink={1} minWidth={0}>
               {depth > 0 && childMark}
               {statusDot(s)}
-              {titleText(s, true)}
+              <Box flexShrink={1} minWidth={0}>
+                {titleText(s)}
+              </Box>
             </Box>
             <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
-              {awaitsReply(s) && (
-                <Text size="caption" color="suggestion">
-                  待回复
+              {rowBadge(s)}
+              {isContextHigh && (
+                <Text size="caption" tabular color={contextColor(ctx)} dimColor={s.isContextStale === true}>
+                  {ctx.percentUsed}%
                 </Text>
               )}
               <Text size="caption" dimColor>
                 {s.isSelf ? '当前' : formatAgo(s.lastActivityAt, now)}
               </Text>
+              {s.isArchived && (
+                <Button
+                  key={`unarchive:${s.id}`}
+                  label="↺ 恢复"
+                  variant="secondary"
+                  onPress={() => pressUnarchive($, s)}
+                />
+              )}
               {infoButton(s)}
             </Box>
           </Box>
-          {isAttention && status && (
-            <Box paddingLeft={2}>
-              <Text size="caption" weight="semibold" color="warning" wrap="truncate-end">
-                {attentionText(status)}
-              </Text>
-            </Box>
-          )}
-          <Box flexDirection="row" justifyContent="space-between" gap={1} paddingLeft={2}>
-            <Box flexDirection="row" gap={1} flexShrink={1} minWidth={0}>
-              <Text size="caption" dimColor wrap="truncate-end">
-                {modelLine(s)}
-              </Text>
-              {pr && !isNarrow && (
-                <Text size="caption" color={pr.color} wrap="truncate-end">
-                  {pr.text}
-                </Text>
-              )}
-            </Box>
-            {s.context && (
-              <Box flexShrink={0}>
-                <Text
-                  size="caption"
-                  weight="medium"
-                  tabular
-                  color={contextColor(s.context)}
-                  dimColor={s.isContextStale === true}
-                >
-                  {isNarrow
-                    ? `${s.context.percentUsed}%`
-                    : `${s.context.percentUsed}% · ${formatTokens(s.context.tokensUsed)}`}
-                </Text>
-              </Box>
-            )}
-          </Box>
-          {s.context ? (
-            <Box paddingLeft={2}>{contextBar(s.context, s.isContextStale === true)}</Box>
-          ) : (
-            <Box paddingLeft={2}>
-              <Text size="caption" dimColor>
-                上下文暂无读数
-              </Text>
-            </Box>
-          )}
           {expanded === s.id && detailCard(s)}
         </Box>
       )
     }
-
-    /** 一行样式：进程已停止的会话、已归档会话。 */
-    const compactRow = (s: SessionRow, depth = 0) => (
-      <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
-            {depth > 0 && childMark}
-            {statusDot(s)}
-            {titleText(s, false)}
-            {!isNarrow && s.info?.model !== undefined && (
-              <Text size="caption" dimColor wrap="truncate-end">
-                {shortModel(s.info.model)}
-              </Text>
-            )}
-          </Box>
-          <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
-            {s.context && (
-              <Text size="caption" tabular color={contextColor(s.context)} dimColor>
-                {s.context.percentUsed}%
-              </Text>
-            )}
-            <Text size="caption" dimColor>
-              {formatAgo(s.lastActivityAt, now)}
-            </Text>
-            {s.isArchived && (
-              <Button
-                key={`unarchive:${s.id}`}
-                label="↺ 恢复"
-                variant="secondary"
-                onPress={() => pressUnarchive($, s)}
-              />
-            )}
-            {infoButton(s)}
-          </Box>
-        </Box>
-        {expanded === s.id && detailCard(s)}
-      </Box>
-    )
 
     /** 行右侧的「⋯」：展开或收起该会话的详情。 */
     const infoButton = (s: SessionRow) => (
@@ -941,6 +890,7 @@ export const register: Register = on => {
         key={`info:${s.id}`}
         label={expanded === s.id ? '▴' : '⋯'}
         plain
+        dimColor
         onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
       />
     )
@@ -1058,7 +1008,8 @@ export const register: Register = on => {
           </Box>
 
           {ctx && (
-            <Box flexDirection="column">
+            <Box flexDirection="column" gap={1}>
+              {contextBar(ctx, s.isContextStale === true)}
               <Text size="caption" dimColor wrap="wrap">
                 上下文 {ctx.percentUsed}% · {formatTokens(ctx.tokensUsed)} /{' '}
                 {formatTokens(ctx.contextWindow)}
@@ -1153,45 +1104,8 @@ export const register: Register = on => {
       </Box>
     )
 
-    const sectionTitle = (title: string, count: number, color?: 'claude' | 'warning') => (
-      <Box flexDirection="row" gap={1}>
-        <Text size="caption" weight="semibold" color={color} dimColor={color === undefined}>
-          {title}
-        </Text>
-        <Text size="caption" tabular dimColor>
-          {count}
-        </Text>
-      </Box>
-    )
-
-    const sessionRow = (s: SessionRow, depth: number) =>
-      isLive(s) ? richRow(s, depth) : compactRow(s, depth)
     const archivedLimit = isSearching ? archived.length : archivedShown
     const searchTail = isSearching ? `匹配「${query.trim()}」的` : ''
-
-    /** 「需要你」：顶部一行一个的汇总，点标题跳过去；会话本身仍留在它所在的分区里。 */
-    const attentionSummary = attention.length > 0 && (
-      <Box key="attention" flexDirection="column">
-        {sectionTitle('需要你', attention.length, 'warning')}
-        {attention.map(s => (
-          <Box key={`attn:${s.id}`} flexDirection="row" alignItems="center" gap={1} minWidth={0}>
-            {statusDot(s)}
-            <Box flexShrink={1} minWidth={0}>
-              <Button key={`open-attn:${s.id}`} plain onPress={press => openSession($, s, press.surface)}>
-                <Text weight="semibold" wrap="truncate-end">
-                  {s.title}
-                </Text>
-              </Button>
-            </Box>
-            <Box flexShrink={0}>
-              <Text size="caption" color="warning">
-                {attentionText(statusOf(s)!)}
-              </Text>
-            </Box>
-          </Box>
-        ))}
-      </Box>
-    )
 
     /** 分区改名 / 删除：点分区标题右侧的「⋯」展开；删除要再点一次确认。 */
     const sectionEditor = (sec: SidebarSection) => {
@@ -1233,71 +1147,113 @@ export const register: Register = on => {
       )
     }
 
-    /** 一个分区：可折叠的标题，下面是会话（子会话缩进挂在父会话下），按原生设置分时间段。 */
-    const sectionBlock = (sec: SidebarSection) => {
-      const rows = placed.get(sec.id) ?? []
-      // 搜索时不显示没有命中的分区；平时空的自建分区也显示，方便往里移会话
-      if (rows.length === 0 && (isSearching || sec.kind !== 'manual')) return null
-      const isCollapsed = !isSearching && collapsed.includes(sec.id)
-      const isEditing = editing.kind === 'section' && editing.id === sec.id
-      const chunks = isCollapsed ? [] : layoutSection(rows, sec, active, now)
-      const limit = isSearching ? Infinity : (sectionShown[sec.id] ?? LIST_PAGE)
+    /**
+     * 分区标题：左边折叠箭头（按钮），右边分区名和数量（小号灰字，同原生的分区标题）；
+     * 自建分区右侧有「⋯」管理。桌面端按钮里的文字样式不生效，所以名字不放进按钮。
+     */
+    const sectionHeader = (
+      id: string,
+      label: string,
+      count: number,
+      options: { isCollapsed: boolean; color?: 'claude' | 'warning'; menu?: ReturnType<typeof Button> },
+    ) => (
+      <Box key={`header:${id}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+        <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+          <Button
+            key={`toggle:${id}`}
+            label={options.isCollapsed ? '▸' : '▾'}
+            plain
+            dimColor
+            onPress={() => toggleCollapsed($, id)}
+          />
+          <Text size="caption" weight="semibold" color={options.color} dimColor={options.color === undefined} wrap="truncate-end">
+            {label}
+          </Text>
+          <Text size="caption" tabular dimColor>
+            {count}
+          </Text>
+        </Box>
+        {options.menu}
+      </Box>
+    )
+
+    /** 一组会话：子会话缩进挂在父会话下，按设置分时间段，每次显示 LIST_PAGE 个。 */
+    const sessionList = (id: string, chunks: SectionChunk[]) => {
+      const limit = isSearching ? Infinity : (sectionShown[id] ?? LIST_PAGE)
       let budget = limit
       const total = chunks.reduce((n, chunk) => n + chunk.nodes.length, 0)
       return (
-        <Box key={`section:${sec.id}`} flexDirection="column" gap={1}>
-          {Svg && <Svg source={SECTION_LINE} alt="" height={2} />}
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-            <Box flexShrink={1} minWidth={0}>
-              <Button key={`toggle:${sec.id}`} plain onPress={() => toggleCollapsed($, sec.id)}>
-                <Text weight="bold" color="claude">
-                  {isCollapsed ? '▶' : '▼'}
-                </Text>{' '}
-                <Text weight="bold" color={sec.kind === 'pinned' ? 'claude' : undefined} wrap="truncate-end">
-                  {sectionLabel(sec)}
-                </Text>{' '}
-                <Text size="caption" tabular dimColor>
-                  {rows.length}
-                </Text>
-              </Button>
-            </Box>
-            {sec.kind === 'manual' && (
-              <Button
-                key={`section-menu:${sec.id}`}
-                label={isEditing ? '▴' : '⋯'}
-                plain
-                onPress={() =>
-                  update($, editingAtom, (): Editing =>
-                    isEditing ? NOT_EDITING : { kind: 'section', id: sec.id, text: sec.name, isConfirmingDelete: false },
-                  )
-                }
-              />
-            )}
-          </Box>
-          {sectionEditor(sec)}
-          {!isCollapsed && rows.length === 0 && (
-            <Text size="caption" dimColor>
-              空分区：在会话的「⋯」里移进来
-            </Text>
-          )}
+        <Box key={`list:${id}`} flexDirection="column">
           {chunks.map(chunk => {
             const nodes = chunk.nodes.slice(0, Math.max(0, budget))
             budget -= nodes.length
             if (nodes.length === 0) return null
             return (
-              <Box key={`chunk:${sec.id}:${chunk.bucket ?? 'all'}`} flexDirection="column" gap={1}>
+              <Box key={`chunk:${id}:${chunk.bucket ?? 'all'}`} flexDirection="column">
                 {chunk.bucket !== undefined && (
-                  <Text size="caption" dimColor>
-                    {BUCKET_LABELS[chunk.bucket]}
-                  </Text>
+                  <Box paddingLeft={2} marginTop={1}>
+                    <Text size="caption" dimColor>
+                      {BUCKET_LABELS[chunk.bucket]}
+                    </Text>
+                  </Box>
                 )}
                 {nodes.map(node => sessionRow(node.row, node.depth))}
               </Box>
             )
           })}
-          {moreButton(`more:${sec.id}`, total, limit, () =>
-            update($, sectionShownAtom, shown => ({ ...shown, [sec.id]: (shown[sec.id] ?? LIST_PAGE) + LIST_PAGE })),
+          {moreButton(`more:${id}`, total, limit, () =>
+            update($, sectionShownAtom, shown => ({ ...shown, [id]: (shown[id] ?? LIST_PAGE) + LIST_PAGE })),
           )}
+        </Box>
+      )
+    }
+
+    /** 最上面的「进行中」：需要你的在前，工作中的在后，各按最近活动。 */
+    const inProgressBlock = () => {
+      if (inProgress.length === 0) return null
+      const isCollapsed = !isSearching && collapsed.includes(IN_PROGRESS_ID)
+      const nodes = buildTree(inProgress, inProgress)
+      return (
+        <Box key={`section:${IN_PROGRESS_ID}`} flexDirection="column">
+          {sectionHeader(IN_PROGRESS_ID, '进行中', inProgress.length, {
+            isCollapsed,
+            color: attention.length > 0 ? 'warning' : 'claude',
+          })}
+          {!isCollapsed && sessionList(IN_PROGRESS_ID, [{ nodes }])}
+        </Box>
+      )
+    }
+
+    /** 一个分区：置顶、自建分区或未分组。 */
+    const sectionBlock = (sec: SidebarSection) => {
+      const rows = placed.get(sec.id) ?? []
+      // 搜索时不显示没有命中的分区；平时空的自建分区也显示（只有标题），方便往里移会话
+      if (rows.length === 0 && (isSearching || sec.kind !== 'manual')) return null
+      const isCollapsed = !isSearching && collapsed.includes(sec.id)
+      const isEditing = editing.kind === 'section' && editing.id === sec.id
+      const menu =
+        sec.kind === 'manual' ? (
+          <Button
+            key={`section-menu:${sec.id}`}
+            label={isEditing ? '▴' : '⋯'}
+            plain
+            dimColor
+            onPress={() =>
+              update($, editingAtom, (): Editing =>
+                isEditing ? NOT_EDITING : { kind: 'section', id: sec.id, text: sec.name, isConfirmingDelete: false },
+              )
+            }
+          />
+        ) : undefined
+      return (
+        <Box key={`section:${sec.id}`} flexDirection="column">
+          {sectionHeader(sec.id, sectionLabel(sec), rows.length, {
+            isCollapsed,
+            color: sec.kind === 'pinned' ? 'claude' : undefined,
+            menu,
+          })}
+          {sectionEditor(sec)}
+          {!isCollapsed && sessionList(sec.id, layoutSection(rows, sec, settled, now))}
         </Box>
       )
     }
@@ -1331,7 +1287,7 @@ export const register: Register = on => {
 
     const activeBody = (
       <Box flexDirection="column" gap={1}>
-        {attentionSummary}
+        {inProgressBlock()}
         {sections.map(sectionBlock)}
         {meta.fetchedAt > 0 && active.length === 0 && (
           <Text size="caption" dimColor>
@@ -1344,7 +1300,7 @@ export const register: Register = on => {
 
     const archivedBody = (
       <Box flexDirection="column">
-        {archived.slice(0, archivedLimit).map(compactRow)}
+        {archived.slice(0, archivedLimit).map(s => sessionRow(s))}
         {!isSearching &&
           moreButton('more-archived', archived.length, archivedShown, () =>
             update($, archivedShownAtom, n => n + LIST_PAGE),

@@ -183,6 +183,25 @@ export function buildTree(order: readonly SessionRow[], all: readonly SessionRow
   return nodes
 }
 
+/** `roots` 加上它们在 `all` 里的各级子会话，顺序是 roots 在前、子会话按 `all` 的顺序在后。 */
+export function withDescendants(roots: readonly SessionRow[], all: readonly SessionRow[]): SessionRow[] {
+  const ids = new Set(roots.map(r => r.id))
+  const result = [...roots]
+  let isGrowing = true
+  while (isGrowing) {
+    isGrowing = false
+    for (const row of all) {
+      const parent = parentOf(row)
+      if (!ids.has(row.id) && parent !== undefined && ids.has(parent)) {
+        ids.add(row.id)
+        result.push(row)
+        isGrowing = true
+      }
+    }
+  }
+  return result
+}
+
 /** 分区里的一个时间段，或者不按时间分时的整段（bucket 为 undefined）。 */
 export type SectionChunk = { bucket?: TimeBucket; nodes: TreeNode[] }
 
