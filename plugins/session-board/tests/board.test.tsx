@@ -371,6 +371,8 @@ test('活跃：进行中在最前，其后置顶、自建分区、未分组按�
   expect(await ui.find({ key: 'family:local_self' })).toBeUndefined()
   expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('▾  1 个子会话')
   expect(await ui.find({ key: 'fold:local_run' })).toBeUndefined()
+  // 卡片里一行样式的子会话不显示模型
+  expect((await ui.find({ key: 'row:local_yday' }))?.text).toContain('Opus 5.5')
   await ui.press({ key: 'fold:local_busy' })
   expect(await ui.find({ key: 'row:local_run' })).toBeUndefined()
   expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('▸  1 个子会话')

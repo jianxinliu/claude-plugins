@@ -926,7 +926,7 @@ export const register: Register = on => {
     }
 
     /** 一行样式：进程已停止的会话、已归档会话。 */
-    const compactRow = (s: SessionRow, depth: number) => (
+    const compactRow = (s: SessionRow, depth: number, isChild: boolean) => (
       <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
         <Box
           key={`row-body:${s.id}`}
@@ -941,7 +941,7 @@ export const register: Register = on => {
           <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
             {statusDot(s)}
             {titleArea(s)}
-            {!isNarrow && s.info?.model !== undefined && (
+            {!isNarrow && !isChild && s.info?.model !== undefined && (
               <Text size="caption" dimColor wrap="truncate-end">
                 {shortModel(s.info.model)}
               </Text>
@@ -973,7 +973,9 @@ export const register: Register = on => {
     )
 
     // 进程在跑的两行（标题行、项目 · 模型 · 强度和用量条），已停止的一行
-    const sessionRow = (s: SessionRow, depth = 0) => (isLive(s) ? richRow(s, depth) : compactRow(s, depth))
+    // 卡片里的子会话一行更窄：一行样式不显示模型，把位置留给标题
+    const sessionRow = (s: SessionRow, depth = 0, isChild = false) =>
+      isLive(s) ? richRow(s, depth) : compactRow(s, depth, isChild)
 
     // 桌面端：悬停整行时显示浅灰底和「⋯」，和原生侧边栏一样；其他端没有悬停，「⋯」常显
     const canHover = e.surface === 'desktop'
@@ -1423,7 +1425,7 @@ export const register: Register = on => {
           </Box>
           {!isFolded && (
             <Box key={`children:${root.row.id}`} flexDirection="column" marginLeft={2}>
-              {children.map(node => sessionRow(node.row, node.depth - 1))}
+              {children.map(node => sessionRow(node.row, node.depth - 1, true))}
             </Box>
           )}
         </Box>
