@@ -1025,7 +1025,7 @@ export const register: Register = on => {
           {hasChildren && (
             <Button
               key={`fold:${s.id}`}
-              label={collapsed.includes(foldId) ? '›' : '⌄'}
+              label={collapsed.includes(foldId) ? '▸' : '▾'}
               plain
               dimColor
               onPress={() => toggleCollapsed($, foldId)}
@@ -1035,15 +1035,17 @@ export const register: Register = on => {
       )
     }
 
-    // 菜单里的一项：整行可点的文字按钮，右边可带一个灰色提示（› 表示还有下一级）
+    // 菜单里的一项：按钮放在纵向 Box 里撑满整行，整行可点；悬停时整行浅灰底。› 表示还有下一级
     const menuItem = (key: string, label: string, onPress: () => unknown, hint?: string) => (
-      <Box key={`item:${key}`} flexDirection="row" justifyContent="space-between" alignItems="center">
-        <Button key={key} label={label} plain onPress={onPress} />
-        {hint !== undefined && (
-          <Text size="caption" dimColor>
-            {hint}
-          </Text>
-        )}
+      <Box
+        key={`item:${key}`}
+        flexDirection="column"
+        alignItems="stretch"
+        paddingY="xs"
+        paddingX="sm"
+        hover={canHover ? { scope: `item:${key}`, backgroundColor: ROW_HOVER_COLOR } : undefined}
+      >
+        <Button key={key} label={hint === undefined ? label : `${label}  ${hint}`} plain onPress={onPress} />
       </Box>
     )
 
@@ -1073,7 +1075,7 @@ export const register: Register = on => {
       const parent = parentOf(s)
       const canDetach = parent !== undefined && (s.isSelf || parent === selfId)
       return (
-        <Box key={`menu:${s.id}`} flexDirection="column" marginLeft={2} marginY={1} paddingX={1} borderStyle="round">
+        <Box key={`menu:${s.id}`} flexDirection="column" alignItems="stretch" marginLeft={2} marginY="xs" paddingY="xs" borderStyle="round">
           {!s.isArchived &&
             menuItem(`pin:${s.id}`, s.isPinned ? '取消置顶' : '置顶', async () => {
               await closeMenu()
@@ -1090,7 +1092,7 @@ export const register: Register = on => {
               `move-open:${s.id}`,
               '移到分区',
               () => update($, editingAtom, (): Editing => (isMoving ? NOT_EDITING : { kind: 'move', id: s.id })),
-              isMoving ? '⌄' : '›',
+              isMoving ? '▾' : '›',
             )}
           {isMoving &&
             targets.map(sec =>
@@ -1336,36 +1338,27 @@ export const register: Register = on => {
     }
 
     /**
-     * 分区标题，和原生一样：小号灰字的名字，后面一个折叠箭头；折叠时在名字后标出数量。
-     * 自建分区右侧有「⋯」管理（桌面端悬停时才显示）。桌面端按钮里的文字样式不生效，所以名字不放进按钮。
+     * 分区标题，和原生一样：灰色的名字后面跟折叠箭头，整行可点；折叠时在名字后标出数量。
+     * 自建分区右侧有「⋯」管理（桌面端悬停时才显示）。
      */
     const sectionHeader = (
       id: string,
       label: string,
       count: number,
-      options: { isCollapsed: boolean; color?: 'claude' | 'warning'; menu?: ReturnType<typeof Button> },
+      options: { isCollapsed: boolean; menu?: ReturnType<typeof Button> },
     ) => (
       <Box
         key={`header:${id}`}
         flexDirection="row"
-        justifyContent="space-between"
         alignItems="center"
         gap={1}
-        marginTop={1}
-        hover={canHover ? { scope: `header:${id}` } : undefined}
+        marginTop="sm"
+        hover={canHover ? { scope: `header:${id}`, backgroundColor: ROW_HOVER_COLOR } : undefined}
       >
-        <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
-          <Text size="caption" weight="medium" color={options.color} dimColor={options.color === undefined} wrap="truncate-end">
-            {label}
-          </Text>
-          {options.isCollapsed && (
-            <Text size="caption" tabular dimColor>
-              {count}
-            </Text>
-          )}
+        <Box flexDirection="column" alignItems="stretch" flexGrow={1} flexShrink={1} minWidth={0} paddingY="xs">
           <Button
             key={`toggle:${id}`}
-            label={options.isCollapsed ? '›' : '⌄'}
+            label={options.isCollapsed ? `${label} ${count}  ▸` : `${label}  ▾`}
             plain
             dimColor
             onPress={() => toggleCollapsed($, id)}
@@ -1435,10 +1428,7 @@ export const register: Register = on => {
       const nodes = buildTree(inProgress, inProgress)
       return (
         <Box key={`section:${IN_PROGRESS_ID}`} flexDirection="column">
-          {sectionHeader(IN_PROGRESS_ID, '进行中', inProgress.length, {
-            isCollapsed,
-            color: attention.length > 0 ? 'warning' : 'claude',
-          })}
+          {sectionHeader(IN_PROGRESS_ID, '进行中', inProgress.length, { isCollapsed })}
           {!isCollapsed && sessionList(IN_PROGRESS_ID, [{ nodes }])}
         </Box>
       )
@@ -1467,11 +1457,7 @@ export const register: Register = on => {
         ) : undefined
       return (
         <Box key={`section:${sec.id}`} flexDirection="column">
-          {sectionHeader(sec.id, sectionLabel(sec), rows.length, {
-            isCollapsed,
-            color: sec.kind === 'pinned' ? 'claude' : undefined,
-            menu,
-          })}
+          {sectionHeader(sec.id, sectionLabel(sec), rows.length, { isCollapsed, menu })}
           {sectionEditor(sec)}
           {!isCollapsed && sessionList(sec.id, layoutSection(rows, sec, settled, now))}
         </Box>
