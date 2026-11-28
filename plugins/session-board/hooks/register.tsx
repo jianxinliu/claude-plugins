@@ -982,30 +982,21 @@ export const register: Register = on => {
     const rowHover = (s: SessionRow) =>
       canHover ? { scope: `row:${s.id}`, backgroundColor: ROW_HOVER_COLOR } : undefined
 
-    /** 行右侧的「⋯」：带内边距的方块按钮，悬停时自己再加一层底色；点开或收起操作菜单。 */
-    const infoButton = (s: SessionRow) => {
-      const button = (
-        <Box
-          key={`more:${s.id}`}
-          paddingX="sm"
-          hover={canHover ? { scope: `more:${s.id}`, backgroundColor: ROW_HOVER_COLOR } : undefined}
-        >
-          <Button
-            key={`info:${s.id}`}
-            label="⋯"
-            plain
-            dimColor={expanded !== s.id}
-            onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
-          />
-        </Box>
-      )
-      if (!canHover || expanded === s.id) return button
-      return (
-        <Box key={`info-wrap:${s.id}`} display="none" hover={{ scope: `row:${s.id}`, display: 'flex' }}>
-          {button}
-        </Box>
-      )
-    }
+    /**
+     * 行右侧的「⋯」：一直显示（平时变淡），带内边距让点击区域大一些；点开或收起操作菜单。
+     * 不做「悬停才显示」：显示 / 隐藏会让鼠标在行和按钮的悬停范围之间来回切换，按钮一直闪、点不到。
+     */
+    const infoButton = (s: SessionRow) => (
+      <Box key={`more:${s.id}`} paddingX="sm">
+        <Button
+          key={`info:${s.id}`}
+          label="⋯"
+          plain
+          dimColor={expanded !== s.id}
+          onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
+        />
+      </Box>
+    )
 
     /**
      * 标题：平时点一下跳到该会话；改名时原地换成输入框（回车保存，✕ 取消）。
@@ -1339,7 +1330,7 @@ export const register: Register = on => {
 
     /**
      * 分区标题，和原生一样：灰色的名字后面跟折叠箭头，整行可点；折叠时在名字后标出数量。
-     * 自建分区右侧有「⋯」管理（桌面端悬停时才显示）。
+     * 自建分区右侧有「⋯」管理，一直显示（平时变淡）。
      */
     const sectionHeader = (
       id: string,
@@ -1363,14 +1354,7 @@ export const register: Register = on => {
             onPress={() => toggleCollapsed($, id)}
           />
         </Box>
-        {options.menu &&
-          (canHover && !(editing.kind === 'section' && editing.id === id) ? (
-            <Box key={`header-menu:${id}`} display="none" hover={{ scope: `header:${id}`, display: 'flex' }}>
-              {options.menu}
-            </Box>
-          ) : (
-            options.menu
-          ))}
+        {options.menu && <Box paddingX="sm">{options.menu}</Box>}
       </Box>
     )
 

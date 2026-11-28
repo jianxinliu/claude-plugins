@@ -29,6 +29,7 @@ claude plugin validate .
 - **会话状态靠各会话自己上报**：会话服务不提供「正在执行 / 等授权」。插件听本会话的 `turn.start`、`turn.complete`、`prompt.submit`、`tool.check`（结果为 `ask`）、`tool.run`、`tool.call`（`AskUserQuestion`）、`ui.notify`，写进 `$.store`。`tool.check` 在权限模式放行之前触发，bypass 模式下也可能先看到 `ask`，所以要在 `tool.run` 时改回工作中。`AskUserQuestion` 本身也会经过 `tool.check`，要跳过。
 - 钩子里 `void` 出去的异步写入要接 `.catch`（写进 `$.ui.log(..., { to: 'debug' })`）：测试结束或模块卸载后写 store 会被拒，没接住就是「a rejection nothing handled」。测试工具的 `$.ui` 没有 `notify`，通知这一路没法在单元测试里触发。
 - **没有模态弹框，面板里也收不到右键**：`$.ui.ask` 只能提问；再 `$.ui.open` 一个面板会变成同一侧栏里的另一个标签页；`ContextMenu`（右键菜单）只对对话记录开放。要看详情就用按钮在行下方展开。
+- **别用「悬停才显示」的按钮**（`display="none"` + `hover={{ scope, display: 'flex' }}`）：桌面端实测（session-board，2026-11-28）按钮一直闪、点不到。按钮外再包一层带自己 `scope` 的 Box 时，鼠标移到按钮上，原来那一行的悬停就断了，按钮被隐藏，鼠标落回行上又显示，来回切换。行内操作按钮一直显示（`dimColor` 变淡）即可；`hover` 只用来改底色，不要用来切换显示。
 - 悬停浮出卡片（绝对定位 + `display="none"` + `hover={{ display: 'flex' }}`）在桌面端能显示，但 `backgroundColor="inverseText"` 不会变成不透明底色，卡片和下面的行叠在一起看不清（2026-11-26 实测）。主题色 `promptBorder` 做悬停底色太重。
 - **跳到任意会话**：app 的 `open_session_in` 只接受本会话和它启动的子会话。插件里用 `$.process.run(['open', link])` 打开 `list_sessions` 给的 `claude://claude.ai/epitaxy/<id>` 深链接，macOS 上实测可用。
 - Box 的 `width` 只接受整数或整数百分比（`"33%"`），`"33.33%"` 会让整棵树被拒；没有 `flexBasis`。可收缩的行要加 `minWidth={0}`，否则长文字会把右侧内容挤出面板。

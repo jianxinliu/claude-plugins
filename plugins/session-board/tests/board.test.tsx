@@ -731,8 +731,9 @@ test('「⋯」菜单：对应原生的会话菜单；点「详情」展开详�
 
   expect(await ui.find({ key: 'menu:local_run' })).toBeUndefined()
   expect((await ui.find({ key: 'info:local_run' }))?.text).toBe('⋯')
-  // 桌面端「⋯」平时隐藏，悬停整行才显示
-  expect((await ui.find({ key: 'info-wrap:local_run' }))?.props.display).toBe('none')
+  // 「⋯」一直显示，不放进悬停才显示的容器（那样会一直闪、点不到）
+  expect(await ui.find({ key: 'info-wrap:local_run' })).toBeUndefined()
+  expect((await ui.find({ key: 'info:local_run' }))?.props.dimColor).toBe(true)
   await ui.press({ key: 'info:local_run' })
   const menu = await ui.find({ key: 'menu:local_run' })
   expect((await ui.findAll({ type: 'Button' }))
