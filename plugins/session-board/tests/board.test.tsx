@@ -627,9 +627,14 @@ test('子会话移到别的分区后不再挂在父会话下，显示在新分�
 })
 
 test('移到顶层后把 detached 写进详情缓存，刷新后已停止的子会话不会又挂回父会话下', async ($, on) => {
-  // local_idle 已停止、由本会话启动；列表每次都带回 startedBy，get_session 只在缓存缺失时才查
+  // local_idle 已停止、由本会话启动；列表每次都带回 startedBy，get_session 带 parentSessionId，移到顶层后带 detached
+  let isDetached = false
   const { store } = mockService(on, [], {
     override: (tool, args) => {
+      if (tool === 'detach_session') isDetached = true
+      if (tool === 'get_session' && args.session_id === 'local_idle') {
+        return { ...LISTED.find(r => r.sessionId === 'local_idle'), parentSessionId: 'local_self', detached: isDetached }
+      }
       if (tool !== 'list_sessions') return undefined
       return answerList(args).map(r => (r.sessionId === 'local_idle' ? { ...r, startedBy: 'local_self' } : r))
     },
@@ -1200,8 +1205,10 @@ test('快照过期而租约在别的会话手里时不刷新，租约过期后�
   await clock.advance(14_000)
   expect(calls.filter(c => c.tool === 'list_sessions').length).toBe(0)
   await clock.advance(15_000)
-  expect(calls.filter(c => c.tool === 'list_sessions').length).toBe(2)
-  expect((store['refresh-lease'] as { owner: string }).owner).toBe('local_self')
+  // 已有快照：只取最近活动的一批，不再取完整列表
+  expect(calls.filter(c => c.tool === 'list_sessions').map(c => c.args)).toEqual([{ include_archived: true, limit: 30 }])
+  // 租约记的是本进程的随机 id，不是会话 id（认不出会话 id 的进程也不会撞上）
+  expect((store['refresh-lease'] as { owner: string }).owner).toMatch(/^instance-/)
   const written = store.snapshot as { fetchedAt: number; rows: { id: string; isSelf: boolean }[] }
   // 检查从会话启动时算起每 5 秒一次：第 20 秒那次租约刚好到期
   expect(written.fetchedAt).toBe(NOW + 20_000)
@@ -1237,6 +1244,71 @@ test('旧版写的快照（没有分区字段）照样能用', async ($, on) => 
   expect(calls.filter(c => c.tool === 'list_sessions')).toEqual([])
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await texts(ui)).toContain('快照里的会话')
+  await ui.unmount()
+})
+
+test('租约持有者为空（旧版里认不出自己的会话）时不当成自己的，租约到期前不刷新', async ($, on) => {
+  const calls: Call[] = []
+  const { clock } = mockService(on, calls, {
+    store: { snapshot: snapshot(NOW - 120_000), 'refresh-lease': { owner: '', until: NOW + 20_000 } },
+    // 本会话也认不出自己
+    override: (tool, args) => (tool === 'get_session' && args.session_id === 'self' ? new Error('not ready') : undefined),
+  })
+  await startSession($, on)
+  await clock.advance(15_000)
+  expect(calls.filter(c => c.tool === 'list_sessions')).toEqual([])
+})
+
+test('启动时没认出自己的，之后每次检查都重试，认出后能上报状态', async ($, on) => {
+  let isReady = false
+  const { clock, store } = mockService(on, [], {
+    store: { snapshot: snapshot(NOW) },
+    override: (tool, args) =>
+      tool === 'get_session' && args.session_id === 'self' && !isReady ? new Error('not ready') : undefined,
+  })
+  on('tool.check', () => ({ decision: 'ask' }) as never)
+  await startSession($, on)
+  await clock.settle()
+  isReady = true
+  await clock.advance(5_000)
+  await $.tool.check({ tool: 'Bash', command: 'ls' } as never)
+  await clock.settle()
+  expect(store['status:local_self']).toMatchObject({ state: 'permission', text: 'Bash' })
+})
+
+test('平时只取最近活动的一批合并进快照：其余沿用，已停止的轮流用 get_session 核对，查不到的去掉', async ($, on) => {
+  const calls: Call[] = []
+  // 快照里有 local_idle（已停止）、local_gone（已删除）、local_older（三周前）；最近一批里只有 local_busy
+  const old = (id: string, title: string, minutes: number) => ({
+    id, title, cwd: '/w', isArchived: false, isRunning: false, isSelf: false, lastActivityAt: ago(minutes), checkedAt: NOW - 600_000,
+  })
+  mockService(on, calls, {
+    store: {
+      snapshot: {
+        version: 1,
+        fetchedAt: NOW - 120_000,
+        sections: [],
+        rows: [old('local_idle', '旧标题', 90), old('local_gone', '已删除的会话', 120), old('local_older', '三周前', 21 * 1440)],
+      },
+    },
+    override: (tool, args) => {
+      if (tool === 'list_sessions') return answerList(args).filter(r => r.sessionId === 'local_busy')
+      if (tool === 'get_session' && args.session_id === 'local_gone') return new Error('Session local_gone not found.')
+      // 在原生侧边栏里改过名
+      if (tool === 'get_session' && args.session_id === 'local_idle') {
+        return { ...LISTED.find(r => r.sessionId === 'local_idle'), title: '原生里改的名字' }
+      }
+      return undefined
+    },
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'refresh' })
+
+  expect(calls.filter(c => c.tool === 'list_sessions').map(c => c.args)).toEqual([{ include_archived: true, limit: 30 }])
+  expect(await ui.find({ key: 'row:local_busy' })).toBeDefined()
+  expect((await ui.find({ key: 'open:local_idle' }))?.text).toBe('原生里改的名字')
+  expect(await ui.find({ key: 'row:local_gone' })).toBeUndefined()
+  expect(calls.some(c => c.tool === 'get_session' && c.args.session_id === 'local_older')).toBe(false)
   await ui.unmount()
 })
 

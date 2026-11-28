@@ -55,7 +55,8 @@ export function toRow(item: unknown, isSelf: boolean): SessionRow | undefined {
     groupId: isRec(item.group) ? str(item.group.id) : undefined,
     groupName: isRec(item.group) ? str(item.group.name) : undefined,
     isPinned: item.pinned === true,
-    parentId: str(item.startedBy),
+    // 列表给 startedBy，get_session 给 parentSessionId，两处都要认
+    parentId: str(item.startedBy) ?? str(item.parentSessionId),
   }
 }
 
