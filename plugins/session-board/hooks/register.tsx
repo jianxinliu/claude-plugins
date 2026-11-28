@@ -606,6 +606,9 @@ type Tab = 'active' | 'archived'
 // 标签下的指示线：当前栏是橙色实线，其余是浅灰细线
 const TAB_LINE_ACTIVE =
   '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="4" viewBox="0 0 1000 4" preserveAspectRatio="none"><rect width="1000" height="4" rx="2" fill="#d97757"/></svg>'
+// 分区之间的分隔线，比标签下的线更淡
+const SECTION_LINE =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="2" viewBox="0 0 1000 2" preserveAspectRatio="none"><rect y="1" width="1000" height="1" fill="#8e8e93" fill-opacity="0.2"/></svg>'
 const TAB_LINE =
   '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="4" viewBox="0 0 1000 4" preserveAspectRatio="none"><rect y="3" width="1000" height="1" fill="#8e8e93" fill-opacity="0.25"/></svg>'
 
@@ -1243,11 +1246,15 @@ export const register: Register = on => {
       const total = chunks.reduce((n, chunk) => n + chunk.nodes.length, 0)
       return (
         <Box key={`section:${sec.id}`} flexDirection="column" gap={1}>
+          {Svg && <Svg source={SECTION_LINE} alt="" height={2} />}
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
             <Box flexShrink={1} minWidth={0}>
               <Button key={`toggle:${sec.id}`} plain onPress={() => toggleCollapsed($, sec.id)}>
-                <Text size="caption" weight="semibold" color={sec.kind === 'pinned' ? 'claude' : undefined} wrap="truncate-end">
-                  {isCollapsed ? '▸' : '▾'} {sectionLabel(sec)}
+                <Text weight="bold" color="claude">
+                  {isCollapsed ? '▶' : '▼'}
+                </Text>{' '}
+                <Text weight="bold" color={sec.kind === 'pinned' ? 'claude' : undefined} wrap="truncate-end">
+                  {sectionLabel(sec)}
                 </Text>{' '}
                 <Text size="caption" tabular dimColor>
                   {rows.length}
