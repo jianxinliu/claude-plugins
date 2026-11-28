@@ -25,6 +25,8 @@ export type SessionRow = {
   isPinned?: boolean
   // 启动它的会话（list_sessions 的 startedBy）；没有时看 info.parentSessionId
   parentId?: string
+  // 最后一次从列表或 get_session 拿到这一行的时间（毫秒）；平时只取最近一批，其余按这个轮流核对
+  checkedAt?: number
   // 运行中的会话每次刷新都取；取不到（空闲、启动中）时沿用上次的读数
   context?: ContextUsage
   // 读数的时间（毫秒）

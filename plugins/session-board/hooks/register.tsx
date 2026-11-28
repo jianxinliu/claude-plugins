@@ -86,7 +86,12 @@ const RECENT_DAYS = 14
 // list_sessions 的结果受 MCP 输出上限约束（每个会话约 480 字符，约 200 个会超限）。
 // 超限时引擎会把全文写进会话的 tool-results 目录，所以每次只取最近一批，超限再减半重试。
 const LIST_LIMITS = [100, 50] as const
-// 停止的会话每次刷新最多补查这么多个的详情，避免首次打开时一下发上百个请求
+// 结果超过约 3.2 万～5.3 万字符（实测：3.2 万没写，5.3 万写了），引擎就会把全文另存进调用方会话的
+// tool-results 目录，不管有没有超限。所以完整列表只在还没有快照时取一次，平时只取最近活动的这么多个
+// （每个约 530 字符，约 1.6 万字符），按 id 合并进快照
+const RECENT_LIMIT = 30
+// 停止的会话每次刷新最多用 get_session 核对这么多个（缓存里没有的优先，其次最久没核对的），
+// 列表只取最近一批，名称、分区、归档等在原生侧边栏里的改动靠这里补上
 const INFO_BATCH = 15
 // 面板窄于这个列数时隐藏项目、分支和 PR
 const NARROW_COLUMNS = 44
@@ -219,8 +224,9 @@ async function listRecent($: Engine, includeArchived: boolean, now: number): Pro
 }
 
 /**
- * 补上 get_session 的详情（模型、强度、创建时间等）：运行中的每次都查，
- * 其余缓存里没有的分批补查。悬停卡片拿不到事件，所以要提前取好。
+ * 用 get_session 补上详情（模型、强度、创建时间等），并核对会话本身的字段：
+ * 运行中的每次都查；已停止的每次挑 INFO_BATCH 个（缓存里没有的优先，其次最久没核对的）。
+ * 查不到的会话（已删除）从结果里去掉。
  */
 async function withSessionInfo(
   $: Engine,
@@ -234,23 +240,40 @@ async function withSessionInfo(
   if (self && selfInfo) cache[self.id] = selfInfo
 
   const recent = rows.filter(r => !r.isSelf && isRecent(r, now, RECENT_DAYS))
-  const targets = [
-    ...recent.filter(isLive),
-    ...recent.filter(r => !isLive(r) && cache[r.id] === undefined).slice(0, INFO_BATCH),
-  ]
+  const stale = recent
+    .filter(r => !isLive(r) && (cache[r.id] === undefined || (r.checkedAt ?? 0) < now))
+    .sort((x, y) => Number(cache[y.id] === undefined) - Number(cache[x.id] === undefined) || (x.checkedAt ?? 0) - (y.checkedAt ?? 0))
+  const targets = [...recent.filter(isLive), ...stale.slice(0, INFO_BATCH)]
+  const checked = new Map<string, SessionRow>()
+  const gone = new Set<string>()
   await Promise.all(
     targets.map(async row => {
-      const info = await callService($, TOOL_GET, sessionArg(row))
-        .then(parseInfo)
-        .catch(() => undefined)
-      if (info) cache[row.id] = info
+      try {
+        const payload = await callService($, TOOL_GET, sessionArg(row))
+        const info = parseInfo(payload)
+        if (info) cache[row.id] = info
+        const fresh = toRow(payload, false)
+        if (fresh) checked.set(row.id, fresh)
+      } catch (err) {
+        // 只认会话服务的原话「Session <id> not found」：工具、服务暂时找不到时不能当成会话被删了，
+        // 删掉的行平时不会再从列表里补回来
+        const message = err instanceof Error ? err.message : String(err)
+        if (message.includes(`Session ${row.id} not found`)) gone.add(row.id)
+      }
     }),
   )
 
   const kept: typeof cache = {}
-  for (const row of rows) if (cache[row.id]) kept[row.id] = cache[row.id]!
+  for (const row of rows) if (cache[row.id] && !gone.has(row.id)) kept[row.id] = cache[row.id]!
   await $.store.set(INFO_KEY, kept)
-  return rows.map(row => (kept[row.id] ? { ...row, info: kept[row.id] } : row))
+  return rows
+    .filter(row => !gone.has(row.id))
+    .map(row => {
+      const fresh = checked.get(row.id)
+      // get_session 和列表给的是同一组字段：拿它更新会话本身，保留上下文读数等本地字段
+      const base = fresh ? { ...row, ...fresh, isSelf: row.isSelf, checkedAt: now } : row
+      return kept[row.id] ? { ...base, info: kept[row.id] } : base
+    })
 }
 
 type Snapshot = {
@@ -282,6 +305,13 @@ function parseLease(value: unknown): Lease | undefined {
 
 // 本会话在会话服务里的 id（local_…），用来在共享快照里认出「当前」
 let selfId = ''
+// 刷新租约的持有者：本进程的随机 id。不用 selfId：认不出自己的进程 selfId 为空，
+// 会把别的空持有者当成自己，好几个会话同时刷新
+const instanceId = `instance-${Math.random().toString(36).slice(2)}`
+// 认不出自己时下次重试的时刻和间隔
+const IDENTIFY_MAX_DELAY_MS = 5 * 60_000
+let identifyRetryAt = 0
+let identifyDelay = TICK_MS
 
 /** 把共享快照放进本会话的状态；「当前」按本会话的 id 重新标。 */
 async function adopt($: Engine, snap: Snapshot): Promise<void> {
@@ -342,14 +372,23 @@ async function pullStatuses($: Engine): Promise<void> {
  * 这样同一时刻只有一个会话在调用会话服务。
  */
 async function tick($: Engine): Promise<void> {
+  const now = await $.clock.now()
+  // 启动时没认出自己（会话服务还没就绪）就再试，否则上报不了状态、也认不出「当前」；
+  // 没有会话服务的地方（终端里的会话）一直认不出，间隔逐次加倍，最长 5 分钟
+  if (selfId === '' && now >= identifyRetryAt) {
+    await identifySelf($)
+    if (selfId === '') {
+      identifyDelay = Math.min(identifyDelay * 2, IDENTIFY_MAX_DELAY_MS)
+      identifyRetryAt = now + identifyDelay
+    }
+  }
   await pullStatuses($)
   await pullCollapsed($)
-  const now = await $.clock.now()
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap === undefined || now - snap.fetchedAt >= REFRESH_MS) {
     const lease = parseLease(await $.store.get(LEASE_KEY))
-    if (lease === undefined || lease.until <= now || lease.owner === selfId) {
-      await $.store.set(LEASE_KEY, { owner: selfId, until: now + LEASE_MS })
+    if (lease === undefined || lease.until <= now || lease.owner === instanceId) {
+      await $.store.set(LEASE_KEY, { owner: instanceId, until: now + LEASE_MS })
       await refresh($)
       return
     }
@@ -360,9 +399,13 @@ async function tick($: Engine): Promise<void> {
 }
 
 /** 会话启动时：先认出自己、摆上共享快照（立即有内容），再按用户上次的选择决定是否打开面板。 */
-async function start($: Engine): Promise<void> {
+async function identifySelf($: Engine): Promise<void> {
   const self = toRow(await callService($, TOOL_GET, { session_id: 'self' }).catch(() => undefined), true)
-  selfId = self?.id ?? ''
+  if (self) selfId = self.id
+}
+
+async function start($: Engine): Promise<void> {
+  await identifySelf($)
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap !== undefined) await adopt($, snap)
   await pullCollapsed($)
@@ -383,15 +426,32 @@ async function refresh($: Engine): Promise<void> {
   isRefreshing = true
   try {
     const now = await $.clock.now()
-    // 活跃和已归档分开取：已归档的会话多，混在一起取会挤掉活跃会话
-    const active = await listRecent($, false, now)
-    const all = await listRecent($, true, now)
+    const prev = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
     // list_sessions 不含当前会话，单独补上
     const selfPayload = await callService($, TOOL_GET, { session_id: 'self' }).catch(
       () => undefined,
     )
     const self = toRow(selfPayload, true)
-    const listed = mergeRows(self ? [self] : [], active.rows, all.rows)
+    const stamp = (row: SessionRow): SessionRow => ({ ...row, checkedAt: now })
+    let listed: SessionRow[]
+    let note = prev?.note
+    if (prev === undefined || prev.rows.length === 0) {
+      // 还没有快照：完整取一次。活跃和已归档分开取，已归档的会话多，混在一起取会挤掉活跃会话
+      const active = await listRecent($, false, now)
+      const all = await listRecent($, true, now)
+      listed = mergeRows(self ? [stamp(self)] : [], active.rows.map(stamp), all.rows.map(stamp))
+      note = active.isCut || all.isCut ? `会话较多，只取了最近 ${LIST_LIMITS[0]} 个` : undefined
+    } else {
+      // 平时：最近活动的一批覆盖快照里的同一会话，其余沿用快照，两周前且不在运行的丢掉
+      const latest = parseList(await callService($, TOOL_LIST, { include_archived: true, limit: RECENT_LIMIT }))
+      listed = mergeRows(
+        self ? [stamp(self)] : [],
+        latest.map(stamp),
+        prev.rows.map(row => ({ ...row, isSelf: false })),
+      ).filter(row => row.isSelf || isRecent(row, now, RECENT_DAYS))
+      // 「会话较多」只在近两周的会话仍有一整批那么多时才保留
+      if (listed.length < LIST_LIMITS[0]) note = undefined
+    }
     const sections = await callService($, TOOL_SECTIONS, {}, SIDEBAR_SERVER)
       .then(parseSections)
       .catch(async () => {
@@ -414,7 +474,6 @@ async function refresh($: Engine): Promise<void> {
     const applied = applyMemo(withContext, memo, now, RECENT_DAYS)
     await $.store.set(MEMO_KEY, applied.memo)
 
-    const isCut = active.isCut || all.isCut
     if (self) selfId = self.id
     const snap: Snapshot = {
       version: SNAPSHOT_VERSION,
@@ -422,7 +481,7 @@ async function refresh($: Engine): Promise<void> {
       rows: applied.rows.map(row => ({ ...row, isSelf: false })),
       sections,
       fetchedAt: now,
-      note: isCut ? `会话较多，只取了最近 ${LIST_LIMITS[0]} 个` : undefined,
+      note,
     }
     await $.store.set(SNAPSHOT_KEY, snap)
     await adopt($, snap)
@@ -489,8 +548,8 @@ async function act(
 async function requestRefresh($: Engine): Promise<void> {
   const now = await $.clock.now()
   const lease = parseLease(await $.store.get(LEASE_KEY))
-  if (lease === undefined || lease.until <= now || lease.owner === selfId) {
-    await $.store.set(LEASE_KEY, { owner: selfId, until: now + LEASE_MS })
+  if (lease === undefined || lease.until <= now || lease.owner === instanceId) {
+    await $.store.set(LEASE_KEY, { owner: instanceId, until: now + LEASE_MS })
     await refresh($)
     return
   }
@@ -666,15 +725,10 @@ async function openSession($: Engine, row: SessionRow, surface: RenderSurface): 
 }
 
 async function pressUnarchive($: Engine, row: SessionRow): Promise<void> {
-  try {
-    await callService($, TOOL_UNARCHIVE, { session_id: row.id })
-    await $.ui.toast(`已恢复：${row.title}`)
-  } catch (err) {
-    await $.ui.toast(
-      `恢复失败（${row.title}）：${err instanceof Error ? err.message : String(err)}`,
-    )
-  }
-  await refresh($)
+  const ok = await act($, `恢复「${row.title}」`, () => callService($, TOOL_UNARCHIVE, { session_id: row.id }), {
+    row: sameRow(row, r => ({ ...r, isArchived: false })),
+  })
+  if (ok) $.ui.toast(`已恢复：${row.title}`)
 }
 
 const FAST_MODE: Record<string, string> = { on: '开', off: '关', cooldown: '冷却中' }
