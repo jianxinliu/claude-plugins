@@ -255,7 +255,10 @@ async function withSessionInfo(
         const fresh = toRow(payload, false)
         if (fresh) checked.set(row.id, fresh)
       } catch (err) {
-        if (/not found/i.test(err instanceof Error ? err.message : String(err))) gone.add(row.id)
+        // 只认会话服务的原话「Session <id> not found」：工具、服务暂时找不到时不能当成会话被删了，
+        // 删掉的行平时不会再从列表里补回来
+        const message = err instanceof Error ? err.message : String(err)
+        if (message.includes(`Session ${row.id} not found`)) gone.add(row.id)
       }
     }),
   )
@@ -305,6 +308,10 @@ let selfId = ''
 // 刷新租约的持有者：本进程的随机 id。不用 selfId：认不出自己的进程 selfId 为空，
 // 会把别的空持有者当成自己，好几个会话同时刷新
 const instanceId = `instance-${Math.random().toString(36).slice(2)}`
+// 认不出自己时下次重试的时刻和间隔
+const IDENTIFY_MAX_DELAY_MS = 5 * 60_000
+let identifyRetryAt = 0
+let identifyDelay = TICK_MS
 
 /** 把共享快照放进本会话的状态；「当前」按本会话的 id 重新标。 */
 async function adopt($: Engine, snap: Snapshot): Promise<void> {
@@ -365,11 +372,18 @@ async function pullStatuses($: Engine): Promise<void> {
  * 这样同一时刻只有一个会话在调用会话服务。
  */
 async function tick($: Engine): Promise<void> {
-  // 启动时没认出自己（会话服务还没就绪）就再试，否则上报不了状态、也认不出「当前」
-  if (selfId === '') await identifySelf($)
+  const now = await $.clock.now()
+  // 启动时没认出自己（会话服务还没就绪）就再试，否则上报不了状态、也认不出「当前」；
+  // 没有会话服务的地方（终端里的会话）一直认不出，间隔逐次加倍，最长 5 分钟
+  if (selfId === '' && now >= identifyRetryAt) {
+    await identifySelf($)
+    if (selfId === '') {
+      identifyDelay = Math.min(identifyDelay * 2, IDENTIFY_MAX_DELAY_MS)
+      identifyRetryAt = now + identifyDelay
+    }
+  }
   await pullStatuses($)
   await pullCollapsed($)
-  const now = await $.clock.now()
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap === undefined || now - snap.fetchedAt >= REFRESH_MS) {
     const lease = parseLease(await $.store.get(LEASE_KEY))
@@ -435,6 +449,8 @@ async function refresh($: Engine): Promise<void> {
         latest.map(stamp),
         prev.rows.map(row => ({ ...row, isSelf: false })),
       ).filter(row => row.isSelf || isRecent(row, now, RECENT_DAYS))
+      // 「会话较多」只在近两周的会话仍有一整批那么多时才保留
+      if (listed.length < LIST_LIMITS[0]) note = undefined
     }
     const sections = await callService($, TOOL_SECTIONS, {}, SIDEBAR_SERVER)
       .then(parseSections)

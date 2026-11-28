@@ -895,7 +895,7 @@ test('打不开会话时复制链接并提示', async ($, on) => {
   await ui.unmount()
 })
 
-test('停止的会话只在缓存里没有时补查详情', async ($, on) => {
+test('刚从列表拿到的已停止会话，只补查缓存里没有的详情', async ($, on) => {
   const calls: Call[] = []
   const { store } = mockService(on, calls)
 
@@ -1259,6 +1259,19 @@ test('租约持有者为空（旧版里认不出自己的会话）时不当成�
   expect(calls.filter(c => c.tool === 'list_sessions')).toEqual([])
 })
 
+test('一直认不出自己时，重试间隔逐次加倍', async ($, on) => {
+  const calls: Call[] = []
+  const { clock } = mockService(on, calls, {
+    store: { snapshot: snapshot(NOW) },
+    override: (tool, args) => (tool === 'get_session' && args.session_id === 'self' ? new Error('no service') : undefined),
+  })
+  await startSession($, on)
+  await clock.advance(60_000)
+  const selfLookups = calls.filter(c => c.tool === 'get_session' && c.args.session_id === 'self').length
+  // 启动 1 次 + 检查时第 1、2(10s)、3(30s) 次，不是每 5 秒一次（那样是 13 次）
+  expect(selfLookups).toBeLessThanOrEqual(5)
+})
+
 test('启动时没认出自己的，之后每次检查都重试，认出后能上报状态', async ($, on) => {
   let isReady = false
   const { clock, store } = mockService(on, [], {
@@ -1288,12 +1301,19 @@ test('平时只取最近活动的一批合并进快照：其余沿用，已停�
         version: 1,
         fetchedAt: NOW - 120_000,
         sections: [],
-        rows: [old('local_idle', '旧标题', 90), old('local_gone', '已删除的会话', 120), old('local_older', '三周前', 21 * 1440)],
+        rows: [
+          old('local_idle', '旧标题', 90),
+          old('local_gone', '已删除的会话', 120),
+          old('local_older', '三周前', 21 * 1440),
+          old('local_older2', '服务出错时的会话', 200),
+        ],
       },
     },
     override: (tool, args) => {
       if (tool === 'list_sessions') return answerList(args).filter(r => r.sessionId === 'local_busy')
       if (tool === 'get_session' && args.session_id === 'local_gone') return new Error('Session local_gone not found.')
+      // 服务暂时找不到工具：不能当成会话被删了
+      if (tool === 'get_session' && args.session_id === 'local_older2') return new Error('MCP tool get_session not found')
       // 在原生侧边栏里改过名
       if (tool === 'get_session' && args.session_id === 'local_idle') {
         return { ...LISTED.find(r => r.sessionId === 'local_idle'), title: '原生里改的名字' }
@@ -1308,6 +1328,7 @@ test('平时只取最近活动的一批合并进快照：其余沿用，已停�
   expect(await ui.find({ key: 'row:local_busy' })).toBeDefined()
   expect((await ui.find({ key: 'open:local_idle' }))?.text).toBe('原生里改的名字')
   expect(await ui.find({ key: 'row:local_gone' })).toBeUndefined()
+  expect(await ui.find({ key: 'row:local_older2' })).toBeDefined()
   expect(calls.some(c => c.tool === 'get_session' && c.args.session_id === 'local_older')).toBe(false)
   await ui.unmount()
 })
