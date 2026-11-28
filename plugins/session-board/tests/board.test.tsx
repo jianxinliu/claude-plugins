@@ -326,7 +326,7 @@ async function header(ui: { find: (q: { key: string }) => Promise<{ text: string
 
 test('活跃：进行中在最前，其后置顶、自建分区、未分组按时间；子会话挂在父会话下', async ($, on) => {
   const calls: Call[] = []
-  mockService(on, calls)
+  const { store } = mockService(on, calls)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
@@ -363,15 +363,18 @@ test('活跃：进行中在最前，其后置顶、自建分区、未分组按�
   // 「评估」只数留在分区里的会话：local_run 跟着父会话去了进行中
   expect(await header(ui, 'g1')).toBe('评估  ▾⋯')
   expect(await header(ui, 'sessions')).toBe('未分组  ▾')
-  // 子会话只缩进；父会话标题后有折叠箭头，点了收起子会话（存进折叠列表），再点展开
-  const child = await ui.find({ key: 'row:local_run' })
-  expect(child?.props.marginLeft).toBe(2)
-  expect((await ui.find({ key: 'row:local_busy' }))?.props.marginLeft).toBe(0)
-  expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('▾')
+  // 父会话和子会话合成一张卡片，子会话缩进在卡片里；整行「▾ N 个子会话」点了折叠（存进折叠列表），再点展开
+  const family = await ui.find({ key: 'family:local_busy' })
+  expect(family?.props.borderStyle).toBe('round')
+  expect((await ui.find({ key: 'children:local_busy' }))?.text).toContain('进程在跑的空闲会话')
+  expect((await ui.find({ key: 'children:local_busy' }))?.props.marginLeft).toBe(2)
+  expect(await ui.find({ key: 'family:local_self' })).toBeUndefined()
+  expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('▾  1 个子会话')
   expect(await ui.find({ key: 'fold:local_run' })).toBeUndefined()
   await ui.press({ key: 'fold:local_busy' })
   expect(await ui.find({ key: 'row:local_run' })).toBeUndefined()
-  expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('▸')
+  expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('▸  1 个子会话')
+  expect(store['collapsed-sections']).toEqual(['fold:local_busy'])
   await ui.press({ key: 'fold:local_busy' })
   expect(await ui.find({ key: 'row:local_run' })).toBeDefined()
 
@@ -580,7 +583,7 @@ test('移到顶层：只对本会话（或本会话启动的）子会话出现�
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await openMenu(ui, 'local_self')
-  expect((await ui.find({ key: 'row:local_self' }))?.props.marginLeft).toBe(2)
+  expect((await ui.find({ key: 'children:local_busy' }))?.text).toContain('本会话')
 
   // 别的会话启动的子会话（local_run 由 local_busy 启动）不给这一项
   await ui.press({ key: 'info:local_run' })
@@ -595,7 +598,8 @@ test('移到顶层：只对本会话（或本会话启动的）子会话出现�
   expect(calls.filter(c => c.tool === 'detach_session')).toEqual([
     { server: 'ccd_session_mgmt', tool: 'detach_session', args: { session_id: 'self' } },
   ])
-  expect((await ui.find({ key: 'row:local_self' }))?.props.marginLeft).toBe(0)
+  expect((await ui.find({ key: 'children:local_busy' }))?.text ?? '').not.toContain('本会话')
+  expect(await ui.find({ key: 'row:local_self' })).toBeDefined()
   await ui.unmount()
 })
 

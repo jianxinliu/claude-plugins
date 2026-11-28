@@ -111,6 +111,9 @@ const SNAPSHOT_VERSION = 2
 const IN_PROGRESS_ID = 'in-progress'
 // 折叠了子会话的父会话，和分区一起存在折叠列表里：fold:<会话 id>
 const FOLD_PREFIX = 'fold:'
+// 父会话和子会话合成的卡片：浅灰边框、极浅的底
+const FAMILY_BORDER = 'rgba(142, 142, 147, 0.35)'
+const FAMILY_BACKGROUND = 'rgba(142, 142, 147, 0.06)'
 // 悬停行的浅灰底，接近原生侧边栏
 const ROW_HOVER_COLOR = 'rgba(142, 142, 147, 0.12)'
 // 菜单分组之间的细线
@@ -840,7 +843,7 @@ export const register: Register = on => {
         .join(' · ')
 
     /** 两行样式：进程还在的会话。需要你的行加琥珀色边框和一行说明。 */
-    const richRow = (s: SessionRow, depth: number, hasChildren: boolean) => {
+    const richRow = (s: SessionRow, depth: number) => {
       const pr = prBadge(s)
       const status = statusOf(s)
       const isAttention = needsYou(s)
@@ -848,16 +851,17 @@ export const register: Register = on => {
         <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
           <Box
             key={`row-body:${s.id}`}
+            paddingY="xs"
             flexDirection="column"
             borderStyle={isAttention ? 'round' : undefined}
             borderColor={isAttention ? 'warning' : undefined}
-            paddingX={isAttention ? 1 : 0}
+            paddingX={isAttention ? 1 : 'xs'}
             hover={rowHover(s)}
           >
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
             <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
               {statusDot(s)}
-              {titleArea(s, hasChildren)}
+              {titleArea(s)}
             </Box>
             <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
               {awaitsReply(s) && (
@@ -922,7 +926,7 @@ export const register: Register = on => {
     }
 
     /** 一行样式：进程已停止的会话、已归档会话。 */
-    const compactRow = (s: SessionRow, depth: number, hasChildren: boolean) => (
+    const compactRow = (s: SessionRow, depth: number) => (
       <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
         <Box
           key={`row-body:${s.id}`}
@@ -930,11 +934,13 @@ export const register: Register = on => {
           justifyContent="space-between"
           alignItems="center"
           gap={1}
+          paddingY="xs"
+          paddingX="xs"
           hover={rowHover(s)}
         >
           <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
             {statusDot(s)}
-            {titleArea(s, hasChildren)}
+            {titleArea(s)}
             {!isNarrow && s.info?.model !== undefined && (
               <Text size="caption" dimColor wrap="truncate-end">
                 {shortModel(s.info.model)}
@@ -967,24 +973,29 @@ export const register: Register = on => {
     )
 
     // 进程在跑的两行（标题行、项目 · 模型 · 强度和用量条），已停止的一行
-    const sessionRow = (s: SessionRow, depth = 0, hasChildren = false) =>
-      isLive(s) ? richRow(s, depth, hasChildren) : compactRow(s, depth, hasChildren)
+    const sessionRow = (s: SessionRow, depth = 0) => (isLive(s) ? richRow(s, depth) : compactRow(s, depth))
 
     // 桌面端：悬停整行时显示浅灰底和「⋯」，和原生侧边栏一样；其他端没有悬停，「⋯」常显
     const canHover = e.surface === 'desktop'
     const rowHover = (s: SessionRow) =>
       canHover ? { scope: `row:${s.id}`, backgroundColor: ROW_HOVER_COLOR } : undefined
 
-    /** 行右侧的「⋯」：展开或收起该会话的操作菜单。 */
+    /** 行右侧的「⋯」：带内边距的方块按钮，悬停时自己再加一层底色；点开或收起操作菜单。 */
     const infoButton = (s: SessionRow) => {
       const button = (
-        <Button
-          key={`info:${s.id}`}
-          label="⋯"
-          plain
-          dimColor
-          onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
-        />
+        <Box
+          key={`more:${s.id}`}
+          paddingX="sm"
+          hover={canHover ? { scope: `more:${s.id}`, backgroundColor: ROW_HOVER_COLOR } : undefined}
+        >
+          <Button
+            key={`info:${s.id}`}
+            label="⋯"
+            plain
+            dimColor={expanded !== s.id}
+            onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
+          />
+        </Box>
       )
       if (!canHover || expanded === s.id) return button
       return (
@@ -996,9 +1007,8 @@ export const register: Register = on => {
 
     /**
      * 标题：平时点一下跳到该会话；改名时原地换成输入框（回车保存，✕ 取消）。
-     * 有子会话的，标题后面一个折叠箭头，和原生一样。
      */
-    const titleArea = (s: SessionRow, hasChildren: boolean) => {
+    const titleArea = (s: SessionRow) => {
       if (editing.kind === 'rename-session' && editing.id === s.id) {
         return (
           <Box key={`rename-box:${s.id}`} flexDirection="row" alignItems="center" gap={1} flexGrow={1} flexShrink={1} minWidth={0}>
@@ -1016,21 +1026,9 @@ export const register: Register = on => {
           </Box>
         )
       }
-      const foldId = `${FOLD_PREFIX}${s.id}`
       return (
-        <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
-          <Box flexShrink={1} minWidth={0}>
-            {titleText(s, true)}
-          </Box>
-          {hasChildren && (
-            <Button
-              key={`fold:${s.id}`}
-              label={collapsed.includes(foldId) ? '▸' : '▾'}
-              plain
-              dimColor
-              onPress={() => toggleCollapsed($, foldId)}
-            />
-          )}
+        <Box flexShrink={1} minWidth={0}>
+          {titleText(s, true)}
         </Box>
       )
     }
@@ -1374,34 +1372,78 @@ export const register: Register = on => {
       </Box>
     )
 
-    /** 去掉折叠起来的父会话下的各级子会话，并标出哪些会话下面有子会话。搜索时都展开。 */
-    const unfoldedNodes = (nodes: readonly TreeNode[]) => {
-      const shown: (TreeNode & { hasChildren: boolean })[] = []
-      let foldedDepth = Infinity
-      nodes.forEach((node, index) => {
-        if (node.depth > foldedDepth) return
-        foldedDepth = Infinity
-        const hasChildren = (nodes[index + 1]?.depth ?? -1) > node.depth
-        shown.push({ ...node, hasChildren })
-        if (hasChildren && !isSearching && collapsed.includes(`${FOLD_PREFIX}${node.row.id}`)) foldedDepth = node.depth
-      })
-      return shown
+    /** 把排好的树切成一块一块：每个顶层会话连同它的各级子会话是一块。 */
+    const toFamilies = (nodes: readonly TreeNode[]) => {
+      const families: { root: TreeNode; children: TreeNode[] }[] = []
+      for (let i = 0; i < nodes.length; ) {
+        let end = i + 1
+        while (end < nodes.length && nodes[end]!.depth > nodes[i]!.depth) end++
+        families.push({ root: nodes[i]!, children: nodes.slice(i + 1, end) })
+        i = end
+      }
+      return families
     }
 
-    /** 一组会话：子会话缩进挂在父会话下，按设置分时间段，每次显示 LIST_PAGE 个。 */
-    const sessionList = (id: string, sectionChunks: SectionChunk[]) => {
+    /**
+     * 有子会话的顶层会话画成一张浅底圆角卡片：父会话在上，下面整行「▾ N 个子会话」可点折叠，
+     * 子会话缩进排在卡片里。搜索时都展开。
+     */
+    const familyBlock = (root: TreeNode, children: readonly TreeNode[]) => {
+      if (children.length === 0) return sessionRow(root.row, 0)
+      const foldId = `${FOLD_PREFIX}${root.row.id}`
+      const isFolded = !isSearching && collapsed.includes(foldId)
+      const count = `${children.length} 个子会话`
+      return (
+        <Box
+          key={`family:${root.row.id}`}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={canHover ? FAMILY_BORDER : undefined}
+          borderDimColor={!canHover}
+          backgroundColor={canHover ? FAMILY_BACKGROUND : undefined}
+          paddingX="xs"
+          paddingY="xs"
+        >
+          {sessionRow(root.row, 0)}
+          <Box
+            key={`fold-row:${root.row.id}`}
+            flexDirection="column"
+            alignItems="stretch"
+            paddingY="xs"
+            paddingX="sm"
+            hover={canHover ? { scope: `fold-row:${root.row.id}`, backgroundColor: ROW_HOVER_COLOR } : undefined}
+          >
+            <Button
+              key={`fold:${root.row.id}`}
+              label={isFolded ? `▸  ${count}` : `▾  ${count}`}
+              plain
+              dimColor
+              onPress={() => toggleCollapsed($, foldId)}
+            />
+          </Box>
+          {!isFolded && (
+            <Box key={`children:${root.row.id}`} flexDirection="column" marginLeft={2}>
+              {children.map(node => sessionRow(node.row, node.depth - 1))}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    /** 一组会话：有子会话的成卡片，按设置分时间段；每次显示 LIST_PAGE 块。 */
+    const sessionList = (id: string, chunks: SectionChunk[]) => {
       const limit = isSearching ? Infinity : (sectionShown[id] ?? LIST_PAGE)
       let budget = limit
-      const chunks = sectionChunks.map(chunk => ({ ...chunk, nodes: unfoldedNodes(chunk.nodes) }))
-      const total = chunks.reduce((n, chunk) => n + chunk.nodes.length, 0)
+      const grouped = chunks.map(chunk => ({ ...chunk, families: toFamilies(chunk.nodes) }))
+      const total = grouped.reduce((n, chunk) => n + chunk.families.length, 0)
       return (
         <Box key={`list:${id}`} flexDirection="column">
-          {chunks.map(chunk => {
-            const nodes = chunk.nodes.slice(0, Math.max(0, budget))
-            budget -= nodes.length
-            if (nodes.length === 0) return null
+          {grouped.map(chunk => {
+            const families = chunk.families.slice(0, Math.max(0, budget))
+            budget -= families.length
+            if (families.length === 0) return null
             return (
-              <Box key={`chunk:${id}:${chunk.bucket ?? 'all'}`} flexDirection="column">
+              <Box key={`chunk:${id}:${chunk.bucket ?? 'all'}`} flexDirection="column" gap="xs">
                 {chunk.bucket !== undefined && (
                   <Box paddingLeft={2} marginTop={1}>
                     <Text size="caption" dimColor>
@@ -1409,7 +1451,7 @@ export const register: Register = on => {
                     </Text>
                   </Box>
                 )}
-                {nodes.map(node => sessionRow(node.row, node.depth, node.hasChildren))}
+                {families.map(family => familyBlock(family.root, family.children))}
               </Box>
             )
           })}
