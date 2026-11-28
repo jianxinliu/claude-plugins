@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderSurface } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface, UiPressArgument } from 'claude-code'
 
 import type {
   AttentionState,
@@ -105,8 +105,9 @@ const COLLAPSED_KEY = 'collapsed-sections'
 const STATUS_PREFIX = 'status:'
 // 回合结束后这么久内标「待回复」，再久就当普通空闲
 const DONE_FRESH_MS = 60 * 60_000
-// 快照格式变了就换版本号，旧快照直接丢弃
-const SNAPSHOT_VERSION = 2
+// 快照格式变了就换版本号，旧快照直接丢弃。sections 是 0.9.0 加的可选字段，版本号不变：
+// 换版本号会让还没重启的旧版会话把新快照当无效，双方轮流重新拉取
+const SNAPSHOT_VERSION = 1
 // 「进行中」分组的 id，折叠状态和分区一起存
 const IN_PROGRESS_ID = 'in-progress'
 // 折叠了子会话的父会话，和分区一起存在折叠列表里：fold:<会话 id>
@@ -255,7 +256,7 @@ async function withSessionInfo(
 type Snapshot = {
   version: number
   rows: SessionRow[]
-  // 原生侧边栏的分区；app 窗口没开、取不到时按会话上的分组拼出
+  // 原生侧边栏的分区；app 窗口没开、取不到时按会话上的分组拼出。旧版写的快照没有这个字段
   sections: SidebarSection[]
   fetchedAt: number
   note?: string
@@ -265,8 +266,8 @@ function parseSnapshot(value: unknown): Snapshot | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const snap = value as Partial<Snapshot>
   if (snap.version !== SNAPSHOT_VERSION || !Array.isArray(snap.rows)) return undefined
-  if (typeof snap.fetchedAt !== 'number' || !Array.isArray(snap.sections)) return undefined
-  return snap as Snapshot
+  if (typeof snap.fetchedAt !== 'number') return undefined
+  return { ...(snap as Snapshot), sections: Array.isArray(snap.sections) ? snap.sections : [] }
 }
 
 type Lease = { owner: string; until: number }
@@ -342,6 +343,7 @@ async function pullStatuses($: Engine): Promise<void> {
  */
 async function tick($: Engine): Promise<void> {
   await pullStatuses($)
+  await pullCollapsed($)
   const now = await $.clock.now()
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap === undefined || now - snap.fetchedAt >= REFRESH_MS) {
@@ -363,10 +365,7 @@ async function start($: Engine): Promise<void> {
   selfId = self?.id ?? ''
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap !== undefined) await adopt($, snap)
-  const collapsed = await $.store.get(COLLAPSED_KEY)
-  if (Array.isArray(collapsed)) {
-    await update($, collapsedAtom, () => collapsed.filter((id): id is string => typeof id === 'string'))
-  }
+  await pullCollapsed($)
   if ((await $.store.get(PANE_OPEN_KEY)) !== false) {
     await $.ui.open({ id: PANE, title: PANE_TITLE })
   }
@@ -395,7 +394,10 @@ async function refresh($: Engine): Promise<void> {
     const listed = mergeRows(self ? [self] : [], active.rows, all.rows)
     const sections = await callService($, TOOL_SECTIONS, {}, SIDEBAR_SERVER)
       .then(parseSections)
-      .catch(async () => parseSnapshot(await $.store.get(SNAPSHOT_KEY))?.sections ?? sectionsFromRows(listed))
+      .catch(async () => {
+        const kept = parseSnapshot(await $.store.get(SNAPSHOT_KEY))?.sections ?? []
+        return kept.length > 0 ? kept : sectionsFromRows(listed)
+      })
     const rows = await withSessionInfo($, listed, selfPayload, now)
 
     const withContext = await Promise.all(
@@ -424,6 +426,7 @@ async function refresh($: Engine): Promise<void> {
     }
     await $.store.set(SNAPSHOT_KEY, snap)
     await adopt($, snap)
+    await pruneCollapsed($, sections, applied.rows)
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
     await update($, metaAtom, meta => ({ ...meta, error }))
@@ -473,8 +476,26 @@ async function act(
       to: 'debug',
     }),
   )
-  void refresh($)
+  requestRefresh($).catch(err =>
+    $.ui.log(`session-board：${what}后刷新失败：${err instanceof Error ? err.message : String(err)}`, { to: 'debug' }),
+  )
   return true
+}
+
+/**
+ * 改动之后要一次刷新来核对：租约空闲或在本会话手里就自己刷新；
+ * 否则把快照标成过期，持有租约的会话下一次检查（5 秒内）就会刷新，保证同一时刻只有一个会话调用会话服务。
+ */
+async function requestRefresh($: Engine): Promise<void> {
+  const now = await $.clock.now()
+  const lease = parseLease(await $.store.get(LEASE_KEY))
+  if (lease === undefined || lease.until <= now || lease.owner === selfId) {
+    await $.store.set(LEASE_KEY, { owner: selfId, until: now + LEASE_MS })
+    await refresh($)
+    return
+  }
+  const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
+  if (snap !== undefined) await $.store.set(SNAPSHOT_KEY, { ...snap, fetchedAt: Math.min(snap.fetchedAt, now - REFRESH_MS) })
 }
 
 const idArg = (row: SessionRow) => (row.isSelf ? 'self' : row.id)
@@ -582,16 +603,46 @@ async function detachSession($: Engine, row: SessionRow): Promise<void> {
   await act(
     $,
     '移到顶层',
-    () => callRaw($, MCP_SERVER, TOOL_DETACH, { session_id: idArg(row) }),
-    { row: sameRow(row, r => ({ ...r, parentId: undefined, info: r.info ? { ...r.info, detached: true } : r.info })) },
+    async () => {
+      await callRaw($, MCP_SERVER, TOOL_DETACH, { session_id: idArg(row) })
+      // 已停止会话的详情缓存不会重新获取，而列表每次都带回 startedBy：把 detached 写进缓存，刷新后才不会又挂回去
+      const cache = parseInfoCache(await $.store.get(INFO_KEY))
+      cache[row.id] = { ...cache[row.id], detached: true }
+      await $.store.set(INFO_KEY, cache)
+    },
+    { row: sameRow(row, r => ({ ...r, parentId: undefined, info: { ...r.info, detached: true } })) },
   )
 }
 
+const parseCollapsed = (value: unknown): string[] | undefined =>
+  Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : undefined
+
+/** 折叠 / 展开：以 store 里的最新列表为准再改，别的会话刚折叠的不会被本会话的旧列表冲掉。 */
 async function toggleCollapsed($: Engine, id: string): Promise<void> {
-  const next = await update($, collapsedAtom, ids =>
-    ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id],
-  )
+  const ids = parseCollapsed(await $.store.get(COLLAPSED_KEY)) ?? (await read($, collapsedAtom))
+  const next = ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]
   await $.store.set(COLLAPSED_KEY, next)
+  await update($, collapsedAtom, () => next)
+}
+
+/** 读别的会话改过的折叠列表，有变化才写进本会话的状态。 */
+async function pullCollapsed($: Engine): Promise<void> {
+  const stored = parseCollapsed(await $.store.get(COLLAPSED_KEY))
+  if (stored === undefined) return
+  if (JSON.stringify(stored) !== JSON.stringify(await read($, collapsedAtom))) {
+    await update($, collapsedAtom, () => stored)
+  }
+}
+
+/** 去掉已删分区、已不在列表里的父会话对应的折叠记录，免得越积越多。 */
+async function pruneCollapsed($: Engine, sections: readonly SidebarSection[], rows: readonly SessionRow[]): Promise<void> {
+  const stored = parseCollapsed(await $.store.get(COLLAPSED_KEY))
+  if (stored === undefined) return
+  const valid = new Set([IN_PROGRESS_ID, ...sections.map(sec => sec.id), ...rows.map(r => `${FOLD_PREFIX}${r.id}`)])
+  const kept = stored.filter(id => valid.has(id))
+  if (kept.length === stored.length) return
+  await $.store.set(COLLAPSED_KEY, kept)
+  await update($, collapsedAtom, () => kept)
 }
 
 /**
@@ -1027,7 +1078,7 @@ export const register: Register = on => {
     }
 
     // 菜单里的一项：按钮放在纵向 Box 里撑满整行，整行可点；悬停时整行浅灰底。› 表示还有下一级
-    const menuItem = (key: string, label: string, onPress: () => unknown, hint?: string) => (
+    const menuItem = (key: string, label: string, onPress: (press: UiPressArgument) => unknown, hint?: string) => (
       <Box
         key={`item:${key}`}
         flexDirection="column"
@@ -1121,8 +1172,8 @@ export const register: Register = on => {
             await closeMenu()
             await update($, detailAtom, id => (id === s.id ? '' : s.id))
           })}
-          {menuItem(`copy:${s.id}`, '复制会话 ID', async () => {
-            await $.ui.copy({ text: s.id, surface: e.surface })
+          {menuItem(`copy:${s.id}`, '复制会话 ID', async press => {
+            await $.ui.copy({ text: s.id, surface: press.surface })
             await closeMenu()
           })}
         </Box>
@@ -1486,7 +1537,7 @@ export const register: Register = on => {
         <Box key={`section:${sec.id}`} flexDirection="column">
           {sectionHeader(sec.id, sectionLabel(sec), rows.length, { isCollapsed, menu })}
           {sectionEditor(sec)}
-          {!isCollapsed && sessionList(sec.id, layoutSection(rows, sec, settled, now))}
+          {!isCollapsed && sessionList(sec.id, layoutSection(rows, sec, rows, now))}
         </Box>
       )
     }

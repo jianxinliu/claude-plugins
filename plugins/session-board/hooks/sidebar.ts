@@ -230,8 +230,8 @@ export function layoutSection(
 }
 
 /**
- * 把活跃会话分进各分区。子会话放进父会话所在的分区，
- * 这样嵌套不会被分区拆散（原生侧边栏也把子会话挂在父会话下）。
+ * 把活跃会话分进各分区。子会话默认跟着父会话（原生侧边栏也把子会话挂在父会话下），
+ * 但子会话自己置顶了、或被放进了和父会话不同的分区，就按它自己的位置放，不再挂着。
  */
 export function placeInSections(
   rows: readonly SessionRow[],
@@ -242,12 +242,14 @@ export function placeInSections(
   const resolve = (row: SessionRow, trail: Set<string>): string => {
     const known = home.get(row.id)
     if (known !== undefined) return known
+    const own = sectionOf(row, sections)
     const parentId = parentOf(row)
     const parent = parentId === undefined ? undefined : byId.get(parentId)
-    const section =
-      parent !== undefined && !trail.has(parent.id)
-        ? resolve(parent, new Set(trail).add(row.id))
-        : sectionOf(row, sections)
+    let section = own
+    if (parent !== undefined && !trail.has(parent.id)) {
+      const parentSection = resolve(parent, new Set(trail).add(row.id))
+      if (own === UNGROUPED_ID || own === parentSection) section = parentSection
+    }
     home.set(row.id, section)
     return section
   }

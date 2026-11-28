@@ -240,6 +240,10 @@ function answer(app: AppState, tool: string, args: Record<string, unknown>): unk
   }
 }
 
+/** 不带状态改动的 list_sessions 回答，供 override 在其上改字段。 */
+const answerList = (args: Record<string, unknown>) =>
+  (args.include_archived === true ? LISTED : LISTED.filter(r => !r.isArchived)).slice(0, Number(args.limit)) as Listed[]
+
 const OVERSIZE =
   'Error: result (204,380 characters across 5,460 lines) exceeds maximum allowed tokens. Output has been saved to /tmp/x.txt'
 
@@ -605,6 +609,63 @@ test('移到顶层：只对本会话（或本会话启动的）子会话出现�
   await ui.unmount()
 })
 
+test('子会话移到别的分区后不再挂在父会话下，显示在新分区里', async ($, on) => {
+  const calls: Call[] = []
+  mockService(on, calls)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // local_run 由 local_busy 启动、自己放在「评估」：不在进行中时，显示在评估里而不是父会话的卡片里
+  await ui.press({ key: 'refresh' })
+  await ui.press({ key: 'toggle:in-progress' })
+  await ui.press({ key: 'toggle:in-progress' })
+  expect((await ui.find({ key: 'section:g1' }))?.text ?? '').not.toContain('进程在跑的空闲会话')
+
+  await ui.press({ key: 'info:local_grouped' })
+  await ui.press({ key: 'move-open:local_grouped' })
+  await ui.press({ key: 'move:local_grouped:g2' })
+  expect((await ui.find({ key: 'section:g2' }))?.text).toContain('分区里的会话')
+  await ui.unmount()
+})
+
+test('移到顶层后把 detached 写进详情缓存，刷新后已停止的子会话不会又挂回父会话下', async ($, on) => {
+  // local_idle 已停止、由本会话启动；列表每次都带回 startedBy，get_session 只在缓存缺失时才查
+  const { store } = mockService(on, [], {
+    override: (tool, args) => {
+      if (tool !== 'list_sessions') return undefined
+      return answerList(args).map(r => (r.sessionId === 'local_idle' ? { ...r, startedBy: 'local_self' } : r))
+    },
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'refresh' })
+  expect((await ui.find({ key: 'children:local_self' }))?.text).toContain('已停止的会话')
+
+  await openMenu(ui, 'local_idle')
+  await ui.press({ key: 'detach:local_idle' })
+  await ui.press({ key: 'detach-confirm:local_idle' })
+  await ui.press({ key: 'refresh' })
+  const cache = store['session-info'] as Record<string, { detached?: boolean }>
+  expect(cache.local_idle?.detached).toBe(true)
+  expect(await ui.find({ key: 'children:local_self' })).toBeUndefined()
+  expect((await ui.find({ key: 'section:pinned' }))?.text).toContain('已停止的会话')
+  await ui.unmount()
+})
+
+test('改动后：租约在别的会话手里时不自己刷新，只把快照标成过期', async ($, on) => {
+  const calls: Call[] = []
+  const { store } = mockService(on, calls)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await openMenu(ui, 'local_grouped')
+  const lists = () => calls.filter(c => c.tool === 'list_sessions').length
+  const before = lists()
+  store['refresh-lease'] = { owner: 'local_other', until: NOW + 30_000 }
+  await ui.press({ key: 'pin:local_grouped' })
+  expect(lists()).toBe(before)
+  expect((store.snapshot as { fetchedAt: number }).fetchedAt).toBeLessThanOrEqual(NOW - 60_000)
+  // 置顶的显示先改好了
+  expect(await header(ui, 'pinned')).toBe('置顶  ▾')
+  expect((await ui.find({ key: 'section:pinned' }))?.text).toContain('分区里的会话')
+  await ui.unmount()
+})
+
 test('app 拒绝改动时提示原因，显示不变', async ($, on) => {
   const calls: Call[] = []
   const { toasts } = mockService(on, calls, {
@@ -709,6 +770,21 @@ test('嵌套：子会话挂在父会话下，跟着父会话进分区；移到�
   const placed = placeInSections(all, sections)
   expect(placed.get('g1')?.map(r => r.id).sort()).toEqual(['c', 'gc', 'p'])
   expect(placed.get('sessions')?.map(r => r.id).sort()).toEqual(['d', 'o'])
+
+  // 子会话自己置顶、或放进和父会话不同的分区：按它自己的位置放，不再挂着
+  const pinnedChild = row('pc', 4, { parentId: 'p', isPinned: true })
+  const movedChild = row('mc', 4, { parentId: 'p', groupId: 'g2' })
+  const withOwn = [parent, pinnedChild, movedChild]
+  const ownSections: SidebarSection[] = [
+    { id: 'pinned', kind: 'pinned', name: '', groupBy: 'none', sortBy: 'recency', ascending: false },
+    ...sections.slice(0, 1),
+    { id: 'g2', kind: 'manual', name: 'G2', groupBy: 'none', sortBy: 'recency', ascending: false },
+    ...sections.slice(1),
+  ]
+  const own = placeInSections(withOwn, ownSections)
+  expect(own.get('pinned')?.map(r => r.id)).toEqual(['pc'])
+  expect(own.get('g2')?.map(r => r.id)).toEqual(['mc'])
+  expect(own.get('g1')?.map(r => r.id)).toEqual(['p'])
 
   const a = row('a', 1, { parentId: 'b' })
   const b = row('b', 2, { parentId: 'a' })
@@ -1078,7 +1154,7 @@ async function startSession($: Parameters<TestBody>[0], on: On): Promise<string[
 
 /** 另一个会话刷新后留下的共享快照。 */
 const snapshot = (fetchedAt: number) => ({
-  version: 2,
+  version: 1,
   fetchedAt,
   sections: [],
   rows: [
@@ -1130,6 +1206,38 @@ test('快照过期而租约在别的会话手里时不刷新，租约过期后�
   // 检查从会话启动时算起每 5 秒一次：第 20 秒那次租约刚好到期
   expect(written.fetchedAt).toBe(NOW + 20_000)
   expect(written.rows.some(r => r.isSelf)).toBe(false)
+})
+
+test('折叠状态以 store 为准：别的会话的折叠不被冲掉，也会同步到本会话；刷新时清掉失效的记录', async ($, on) => {
+  const { clock, store } = mockService(on, [], { store: { snapshot: snapshot(NOW) } })
+  await startSession($, on)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'refresh' })
+
+  // 别的会话折叠了「评估」：5 秒内同步过来；本会话再折叠「未分组」，两条都在
+  store['collapsed-sections'] = ['g1', 'fold:local_gone', 'g-deleted']
+  await clock.advance(5_000)
+  expect(await header(ui, 'g1')).toBe('评估 1  ▸⋯')
+  await ui.press({ key: 'toggle:sessions' })
+  expect(store['collapsed-sections']).toEqual(['g1', 'fold:local_gone', 'g-deleted', 'sessions'])
+
+  await ui.press({ key: 'refresh' })
+  expect(store['collapsed-sections']).toEqual(['g1', 'sessions'])
+  await ui.unmount()
+})
+
+test('旧版写的快照（没有分区字段）照样能用', async ($, on) => {
+  const calls: Call[] = []
+  const old = { ...snapshot(NOW - 10_000) } as Record<string, unknown>
+  delete old.sections
+  const { clock } = mockService(on, calls, { store: { snapshot: old } })
+  await startSession($, on)
+  await clock.advance(1_000)
+  expect(calls.filter(c => c.tool === 'list_sessions')).toEqual([])
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await texts(ui)).toContain('快照里的会话')
+  await ui.unmount()
 })
 
 test('用户关掉过面板后，新会话不再自动打开', async ($, on) => {
