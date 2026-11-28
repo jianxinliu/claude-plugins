@@ -7,7 +7,7 @@
     {
       "name": "session-board",
       "source": "./plugins/session-board",
-      "description": "侧边栏会话面板：近两周会话、上下文用量、已归档可恢复"
+      "description": "侧边栏会话面板：按原生分区管理会话（置顶、重命名、移动、子会话嵌套），上下文用量，已归档可恢复"
     },
     {
       "name": "lucid",
