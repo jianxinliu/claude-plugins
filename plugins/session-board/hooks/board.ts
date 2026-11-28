@@ -6,6 +6,7 @@ export const TOOL_LIST = 'list_sessions'
 export const TOOL_GET = 'get_session'
 export const TOOL_USAGE = 'get_usage'
 export const TOOL_UNARCHIVE = 'unarchive_session'
+export const TOOL_DETACH = 'detach_session'
 
 const DAY_MS = 86_400_000
 

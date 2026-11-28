@@ -65,12 +65,14 @@ export type SidebarSection = {
   ascending: boolean
 }
 
-/** 面板里正在编辑的东西：会话改名、分区改名 / 删除确认、新建分区。 */
+/** 面板里正在编辑的东西：会话改名、分区改名 / 删除确认、新建分区、选目标分区、确认移到顶层。 */
 export type Editing =
   | { kind: 'none' }
   | { kind: 'rename-session'; id: string; text: string }
   | { kind: 'section'; id: string; text: string; isConfirmingDelete: boolean }
   | { kind: 'new-section'; text: string }
+  | { kind: 'move'; id: string }
+  | { kind: 'detach'; id: string }
 
 export type ContextCategory = { name: string; tokens: number }
 
@@ -96,6 +98,7 @@ declare module 'claude-code' {
       meta: Shaped<BoardMeta>
       tab: 'active' | 'archived'
       expanded: string
+      detail: string
       statuses: Shaped<Record<string, SessionStatus>>
       archivedShown: number
       // 各分区已展开显示的条数

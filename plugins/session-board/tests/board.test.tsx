@@ -214,6 +214,8 @@ function answer(app: AppState, tool: string, args: Record<string, unknown>): unk
       }
       return { ok: true }
     }
+    case 'detach_session':
+      return { detached: true }
     case 'create_section': {
       const id = `g${app.sections.length}`
       const created = { ...app.sections[2]!, id, name: String(args.name), order: 3.5 }
@@ -316,7 +318,7 @@ function expectOrder(all: string[], order: string[]): void {
   expect(at).toEqual([...at].sort((a, b) => a - b))
 }
 
-/** 分区标题的文字：箭头、名称、数量连在一起，如「▾评估1」。 */
+/** 分区标题的文字：名称、（折叠时的）数量、箭头、（自建分区的）⋯连在一起，如「评估⌄⋯」「未分组1›」。 */
 async function header(ui: { find: (q: { key: string }) => Promise<{ text: string } | undefined> }, id: string) {
   return (await ui.find({ key: `header:${id}` }))?.text
 }
@@ -353,17 +355,24 @@ test('活跃：进行中在最前，其后置顶、自建分区、未分组按�
     '昨天',
     '昨天的会话',
   ])
-  expect(await header(ui, 'in-progress')).toBe('▾进行中3')
+  expect(await header(ui, 'in-progress')).toBe('进行中⌄')
   // 定时任务分区不显示；空的自建分区只有标题
   expect(await ui.find({ key: 'section:routines' })).toBeUndefined()
-  expect((await ui.find({ key: 'section:g2' }))?.text).toBe('▾空分区0⋯')
+  expect((await ui.find({ key: 'section:g2' }))?.text).toBe('空分区⌄⋯')
   // 「评估」只数留在分区里的会话：local_run 跟着父会话去了进行中
-  expect(await header(ui, 'g1')).toBe('▾评估1⋯')
-  expect(await header(ui, 'sessions')).toBe('▾未分组1')
+  expect(await header(ui, 'g1')).toBe('评估⌄⋯')
+  expect(await header(ui, 'sessions')).toBe('未分组⌄')
+  // 子会话只缩进；父会话标题后有折叠箭头，点了收起子会话（存进折叠列表），再点展开
   const child = await ui.find({ key: 'row:local_run' })
   expect(child?.props.marginLeft).toBe(2)
-  expect(child?.text.startsWith('└')).toBe(true)
   expect((await ui.find({ key: 'row:local_busy' }))?.props.marginLeft).toBe(0)
+  expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('⌄')
+  expect(await ui.find({ key: 'fold:local_run' })).toBeUndefined()
+  await ui.press({ key: 'fold:local_busy' })
+  expect(await ui.find({ key: 'row:local_run' })).toBeUndefined()
+  expect((await ui.find({ key: 'fold:local_busy' }))?.text).toBe('›')
+  await ui.press({ key: 'fold:local_busy' })
+  expect(await ui.find({ key: 'row:local_run' })).toBeDefined()
 
   // 工作中的状态点是会动的 SVG
   const dots = (await ui.findAll({ type: 'Svg' })).filter(s => s.props.alt === '工作中')
@@ -397,7 +406,7 @@ test('分区可折叠，折叠状态写进 store 供各会话共用', async ($, 
   await ui.press({ key: 'refresh' })
 
   await ui.press({ key: 'toggle:sessions' })
-  expect(await header(ui, 'sessions')).toBe('▸未分组1')
+  expect(await header(ui, 'sessions')).toBe('未分组1›')
   expect(await ui.find({ key: 'row:local_yday' })).toBeUndefined()
   expect(store['collapsed-sections']).toEqual(['sessions'])
   await ui.press({ key: 'toggle:in-progress' })
@@ -425,28 +434,38 @@ test('取不到分区列表时按会话上的分组拼出分区', async ($, on) 
   await ui.press({ key: 'refresh' })
 
   expect((await texts(ui)).some(t => t.includes('刷新失败'))).toBe(false)
-  expect(await header(ui, 'g1')).toBe('▾评估1⋯')
+  expect(await header(ui, 'g1')).toBe('评估⌄⋯')
   expect(await ui.find({ key: 'row:local_idle' })).toBeDefined()
   await ui.unmount()
 })
 
-/** 刷新后展开某个会话的详情。 */
 type Pressable = {
   press: (target: { key: string }) => Promise<unknown>
   find: (query: { key: string }) => Promise<unknown>
 }
 
-async function openDetail(ui: Pressable, id: string) {
+/** 刷新后点开某个会话的「⋯」菜单。 */
+async function openMenu(ui: Pressable, id: string) {
   await ui.press({ key: 'refresh' })
-  if ((await ui.find({ key: `detail:${id}` })) === undefined) await ui.press({ key: `info:${id}` })
+  if ((await ui.find({ key: `menu:${id}` })) === undefined) await ui.press({ key: `info:${id}` })
 }
 
-test('在详情里改名：调 set_session_title，标题立即更新；本会话用 self', async ($, on) => {
+/** 刷新后从「⋯」菜单展开某个会话的详情。 */
+async function openDetail(ui: Pressable, id: string) {
+  await openMenu(ui, id)
+  await ui.press({ key: `detail-toggle:${id}` })
+}
+
+test('菜单里重命名：标题原地变成输入框，回车调 set_session_title，标题立即更新；本会话用 self', async ($, on) => {
   const calls: Call[] = []
   mockService(on, calls)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await openDetail(ui, 'local_run')
+  await openMenu(ui, 'local_run')
 
+  await ui.press({ key: 'rename-open:local_run' })
+  // 菜单收起，标题换成输入框
+  expect(await ui.find({ key: 'menu:local_run' })).toBeUndefined()
+  expect(await ui.find({ key: 'open:local_run' })).toBeUndefined()
   expect((await ui.find({ key: 'rename:local_run' }))?.props.value).toBe('进程在跑的空闲会话')
   await ui.input({ key: 'rename:local_run', text: '新名字', kind: 'change' })
   await ui.input({ key: 'rename:local_run', text: '  新名字 ' })
@@ -456,11 +475,20 @@ test('在详情里改名：调 set_session_title，标题立即更新；本会�
   ])
   expect((await ui.find({ key: 'open:local_run' }))?.text).toBe('新名字')
 
-  // 名字没变或为空时不调用
+  expect(await ui.find({ key: 'rename:local_run' })).toBeUndefined()
+
+  // ✕ 取消；留空回车也当取消，都不调用
+  await ui.press({ key: 'info:local_run' })
+  await ui.press({ key: 'rename-open:local_run' })
+  await ui.press({ key: 'rename-cancel:local_run' })
+  await ui.press({ key: 'info:local_run' })
+  await ui.press({ key: 'rename-open:local_run' })
   await ui.input({ key: 'rename:local_run', text: '   ' })
   expect(calls.filter(c => c.tool === 'set_session_title').length).toBe(1)
+  expect((await ui.find({ key: 'open:local_run' }))?.text).toBe('新名字')
 
   await ui.press({ key: 'info:local_self' })
+  await ui.press({ key: 'rename-open:local_self' })
   await ui.input({ key: 'rename:local_self', text: '本会话改名' })
   expect(calls.filter(c => c.tool === 'set_session_title').at(-1)?.args).toEqual({
     session_id: 'self',
@@ -473,21 +501,22 @@ test('置顶与取消置顶：调 set_pinned，会话随即移到置顶分区；
   const calls: Call[] = []
   mockService(on, calls)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await openDetail(ui, 'local_grouped')
+  await openMenu(ui, 'local_grouped')
 
   expect((await ui.find({ key: 'pin:local_grouped' }))?.text).toBe('置顶')
   await ui.press({ key: 'pin:local_grouped' })
+  expect(await ui.find({ key: 'menu:local_grouped' })).toBeUndefined()
   expect(calls.filter(c => c.tool === 'set_pinned')).toEqual([
     { server: 'ccd_sidebar', tool: 'set_pinned', args: { session_id: 'local_grouped', pinned: true } },
   ])
-  expect(await header(ui, 'pinned')).toBe('▾置顶2')
+  expect(await header(ui, 'pinned')).toBe('置顶⌄')
   expectOrder(await texts(ui), ['置顶', '已停止的会话', '分区里的会话', '评估'])
 
   // 置顶了进行中的会话：仍在进行中里，不进置顶
   await ui.press({ key: 'info:local_busy' })
   await ui.press({ key: 'pin:local_busy' })
-  expect(await header(ui, 'pinned')).toBe('▾置顶2')
-  expect(await header(ui, 'in-progress')).toBe('▾进行中3')
+  expect(await header(ui, 'pinned')).toBe('置顶⌄')
+  expect(await header(ui, 'in-progress')).toBe('进行中⌄')
 
   await ui.press({ key: 'info:local_grouped' })
   expect((await ui.find({ key: 'pin:local_grouped' }))?.text).toBe('取消置顶')
@@ -496,7 +525,7 @@ test('置顶与取消置顶：调 set_pinned，会话随即移到置顶分区；
     session_id: 'local_grouped',
     pinned: false,
   })
-  expect(await header(ui, 'pinned')).toBe('▾置顶1')
+  expect(await header(ui, 'pinned')).toBe('置顶⌄')
   await ui.unmount()
 })
 
@@ -504,27 +533,68 @@ test('移到分区：调 move_sessions；移回未分组用 sessions；移进分
   const calls: Call[] = []
   mockService(on, calls)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await openDetail(ui, 'local_idle')
+  await openMenu(ui, 'local_idle')
 
-  const select = await ui.find({ key: 'move:local_idle' })
-  expect(select?.props.value).toBe('sessions')
-  expect((select?.props.options as { label: string }[]).map(o => o.label)).toEqual(['评估', '空分区', '未分组'])
+  // 「移到分区 ›」展开各分区，当前所在的打勾
+  expect(await ui.find({ key: 'move:local_idle:g1' })).toBeUndefined()
+  await ui.press({ key: 'move-open:local_idle' })
+  expect((await ui.find({ key: 'move:local_idle:sessions' }))?.text).toBe('✓ 未分组')
+  expect((await ui.find({ key: 'move:local_idle:g1' }))?.text).toBe('\u3000 评估')
+  expect(await ui.find({ key: 'move:local_idle:pinned' })).toBeUndefined()
 
-  await ui.select({ key: 'move:local_idle', value: 'g2' })
+  await ui.press({ key: 'move:local_idle:g2' })
   expect(calls.filter(c => c.tool === 'move_sessions')).toEqual([
     { server: 'ccd_sidebar', tool: 'move_sessions', args: { session_ids: ['local_idle'], section_id: 'g2' } },
   ])
-  expect(await header(ui, 'g2')).toBe('▾空分区1⋯')
+  expect(await ui.find({ key: 'menu:local_idle' })).toBeUndefined()
+  expect(await header(ui, 'g2')).toBe('空分区⌄⋯')
   expect(await ui.find({ key: 'section:pinned' })).toBeUndefined()
 
-  await ui.select({ key: 'move:local_idle', value: 'sessions' })
+  await ui.press({ key: 'info:local_idle' })
+  await ui.press({ key: 'move-open:local_idle' })
+  await ui.press({ key: 'move:local_idle:sessions' })
   expect(calls.filter(c => c.tool === 'move_sessions').at(-1)?.args).toEqual({
     session_ids: ['local_idle'],
     section_id: 'sessions',
   })
-  // 选回当前所在的分区不调用
-  await ui.select({ key: 'move:local_idle', value: 'sessions' })
+  // 点当前所在的分区不调用
+  await ui.press({ key: 'info:local_idle' })
+  await ui.press({ key: 'move-open:local_idle' })
+  await ui.press({ key: 'move:local_idle:sessions' })
   expect(calls.filter(c => c.tool === 'move_sessions').length).toBe(2)
+  await ui.unmount()
+})
+
+test('移到顶层：只对本会话（或本会话启动的）子会话出现，要确认，调 detach_session', async ($, on) => {
+  const calls: Call[] = []
+  // 和 app 一样：移到顶层之后 get_session 带上 detached
+  let isDetached = false
+  mockService(on, calls, {
+    override: (tool, args) => {
+      if (tool === 'detach_session') isDetached = true
+      return tool === 'get_session' && args.session_id === 'self'
+        ? { ...SELF, parentSessionId: 'local_busy', detached: isDetached }
+        : undefined
+    },
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await openMenu(ui, 'local_self')
+  expect((await ui.find({ key: 'row:local_self' }))?.props.marginLeft).toBe(2)
+
+  // 别的会话启动的子会话（local_run 由 local_busy 启动）不给这一项
+  await ui.press({ key: 'info:local_run' })
+  expect(await ui.find({ key: 'detach:local_run' })).toBeUndefined()
+  await ui.press({ key: 'info:local_self' })
+
+  await ui.press({ key: 'detach:local_self' })
+  expect(calls.some(c => c.tool === 'detach_session')).toBe(false)
+  await ui.press({ key: 'detach-cancel:local_self' })
+  await ui.press({ key: 'detach:local_self' })
+  await ui.press({ key: 'detach-confirm:local_self' })
+  expect(calls.filter(c => c.tool === 'detach_session')).toEqual([
+    { server: 'ccd_session_mgmt', tool: 'detach_session', args: { session_id: 'self' } },
+  ])
+  expect((await ui.find({ key: 'row:local_self' }))?.props.marginLeft).toBe(0)
   await ui.unmount()
 })
 
@@ -534,12 +604,13 @@ test('app 拒绝改动时提示原因，显示不变', async ($, on) => {
     override: tool => (tool === 'set_pinned' ? new Error('The user declined') : undefined),
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await openDetail(ui, 'local_busy')
+  await openMenu(ui, 'local_busy')
 
   await ui.press({ key: 'pin:local_busy' })
   expect(toasts.at(-1)).toBe('置顶失败：set_pinned 出错：The user declined')
+  await ui.press({ key: 'info:local_busy' })
   expect((await ui.find({ key: 'pin:local_busy' }))?.text).toBe('置顶')
-  expect(await header(ui, 'pinned')).toBe('▾置顶1')
+  expect(await header(ui, 'pinned')).toBe('置顶⌄')
   await ui.unmount()
 })
 
@@ -567,7 +638,7 @@ test('分区管理：新建、改名、删除（要确认），删除后会话�
   expect(calls.filter(c => c.tool === 'rename_section').map(c => c.args)).toEqual([
     { section_id: 'g1', name: '评测' },
   ])
-  expect(await header(ui, 'g1')).toBe('▾评测1⋯')
+  expect(await header(ui, 'g1')).toBe('评测⌄⋯')
   const snap = store.snapshot as { sections: { id: string; name: string }[] }
   expect(snap.sections.find(sec => sec.id === 'g1')?.name).toBe('评测')
 
@@ -581,7 +652,7 @@ test('分区管理：新建、改名、删除（要确认），删除后会话�
   await ui.press({ key: 'section-delete-confirm:g1' })
   expect(calls.filter(c => c.tool === 'delete_section').map(c => c.args)).toEqual([{ section_id: 'g1' }])
   expect(await ui.find({ key: 'section:g1' })).toBeUndefined()
-  expect(await header(ui, 'sessions')).toBe('▾未分组2')
+  expect(await header(ui, 'sessions')).toBe('未分组⌄')
   await ui.unmount()
 })
 
@@ -645,17 +716,26 @@ test('分区内排序沿用原生设置：按名称、按时间正反序，当�
   expect(sortInSection(rows, { sortBy: 'recency', ascending: true }).map(r => r.id)).toEqual(['self', 'a', 'c', 'b'])
 })
 
-test('点「⋯」在行下方展开详情和上下文构成，再点收起', async ($, on) => {
+test('「⋯」菜单：对应原生的会话菜单；点「详情」展开详情和上下文构成，再点收起', async ($, on) => {
   mockService(on, [])
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
 
-  expect(await ui.find({ key: 'detail:local_run' })).toBeUndefined()
+  expect(await ui.find({ key: 'menu:local_run' })).toBeUndefined()
   expect((await ui.find({ key: 'info:local_run' }))?.text).toBe('⋯')
+  // 桌面端「⋯」平时隐藏，悬停整行才显示
+  expect((await ui.find({ key: 'info-wrap:local_run' }))?.props.display).toBe('none')
   await ui.press({ key: 'info:local_run' })
+  const menu = await ui.find({ key: 'menu:local_run' })
+  expect((await ui.findAll({ type: 'Button' }))
+    .map(b => b.key ?? '')
+    .filter(key => key.endsWith(':local_run') && !/^(open|info|fold):/.test(key)))
+    .toEqual(['pin:local_run', 'rename-open:local_run', 'move-open:local_run', 'detail-toggle:local_run', 'copy:local_run'])
+  expect(menu).toBeDefined()
+  await ui.press({ key: 'detail-toggle:local_run' })
+  expect(await ui.find({ key: 'menu:local_run' })).toBeUndefined()
   expect(await ui.find({ key: 'detail:local_run' })).toBeDefined()
-  expect((await ui.find({ key: 'info:local_run' }))?.text).toBe('▴')
 
   const all = await texts(ui)
   expect(all).toContain('空闲（进程运行中）')
@@ -673,16 +753,17 @@ test('点「⋯」在行下方展开详情和上下文构成，再点收起', as
   )
   expect(breakdown).toBeDefined()
 
-  expect(await ui.find({ key: 'copy:local_run' })).toBeDefined()
-
   // 一次只展开一个：展开本会话时收起前一个；本会话卡片里有权限模式和快速模式
   await ui.press({ key: 'info:local_self' })
+  await ui.press({ key: 'detail-toggle:local_self' })
   expect(await ui.find({ key: 'detail:local_run' })).toBeUndefined()
   const self = await texts(ui)
   expect(self).toContain('bypassPermissions')
   expect(self).toContain('关')
 
   await ui.press({ key: 'info:local_self' })
+  expect((await ui.find({ key: 'detail-toggle:local_self' }))?.text).toBe('收起详情')
+  await ui.press({ key: 'detail-toggle:local_self' })
   expect(await ui.find({ key: 'detail:local_self' })).toBeUndefined()
   await ui.unmount()
 })
@@ -753,10 +834,8 @@ test('只有已归档会话有恢复按钮，点一次即恢复，没有归档�
     await ui.press({ key: 'refresh' })
     // 终端画不出 Svg：状态点是文字，详情里的用量条退回 Progress
     if (surface === 'terminal') {
-      await ui.press({ key: 'info:local_run' })
       expect(await ui.findAll({ type: 'Svg' })).toEqual([])
       expect((await texts(ui)).some(t => /85% · 850k \/ 1M/.test(t))).toBe(true)
-      await ui.press({ key: 'info:local_run' })
     }
 
     // 两栏里除了打开、复制、切栏、折叠、分区管理、刷新，只有已归档的恢复按钮
@@ -764,7 +843,7 @@ test('只有已归档会话有恢复按钮，点一次即恢复，没有归档�
       await ui.press({ key: `tab-button:${tab}` })
       const keys = (await ui.findAll({ type: 'Button' }))
         .map(b => b.key ?? '')
-        .filter(key => !/^(open:|copy:|info:|tab-button:|toggle:|section-menu:|new-section-open)/.test(key))
+        .filter(key => !/^(open:|info:|fold:|tab-button:|toggle:|section-menu:|new-section-open)/.test(key))
       expect(keys.sort()).toEqual(tab === 'archived' ? ['refresh', 'unarchive:local_old'] : ['refresh'])
     }
     await ui.unmount()
@@ -1071,7 +1150,7 @@ test('会话上报的状态：需要你、工作中的排在「进行中」，�
   const all = await texts(ui)
   // 等授权的子会话排在进行中第一个（父会话已回合结束，不在进行中）；本会话在工作
   expectOrder(all, ['进行中', '进程在跑的空闲会话', '等你授权 · Bash', '本会话', '置顶', '未分组', '工作中的会话'])
-  expect(await header(ui, 'in-progress')).toBe('▾进行中2')
+  expect(await header(ui, 'in-progress')).toBe('进行中⌄')
   expect((await ui.find({ type: 'Text', text: '进行中' }))?.props.color).toBe('warning')
   expect((await ui.findAll({ type: 'Svg' })).some(s => s.props.alt === '需要你')).toBe(true)
 

@@ -15,6 +15,7 @@ import {
   OversizeError,
   TOOL_GET,
   TOOL_LIST,
+  TOOL_DETACH,
   TOOL_UNARCHIVE,
   TOOL_USAGE,
   applyMemo,
@@ -52,7 +53,9 @@ import {
 import {
   BUCKET_LABELS,
   type SectionChunk,
+  type TreeNode,
   buildTree,
+  parentOf,
   withDescendants,
   SIDEBAR_SERVER,
   TOOL_CREATE_SECTION,
@@ -106,6 +109,13 @@ const DONE_FRESH_MS = 60 * 60_000
 const SNAPSHOT_VERSION = 2
 // 「进行中」分组的 id，折叠状态和分区一起存
 const IN_PROGRESS_ID = 'in-progress'
+// 折叠了子会话的父会话，和分区一起存在折叠列表里：fold:<会话 id>
+const FOLD_PREFIX = 'fold:'
+// 悬停行的浅灰底，接近原生侧边栏
+const ROW_HOVER_COLOR = 'rgba(142, 142, 147, 0.12)'
+// 菜单分组之间的细线
+const MENU_DIVIDER =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="2" viewBox="0 0 1000 2" preserveAspectRatio="none"><rect y="1" width="1000" height="1" fill="#8e8e93" fill-opacity="0.25"/></svg>'
 // 「工作中」状态点的颜色（Claude 橙）
 const WORKING_COLOR = '#d97757'
 
@@ -144,9 +154,11 @@ const collapsedAtom = atom(
   [] as string[],
   { shape: 'collapsed-1' },
 )
+// 展开了详情卡片的会话；空串表示没有
+const detailAtom = atom({ plugin: 'session-board', key: 'detail' } as const, '')
 const NOT_EDITING: Editing = { kind: 'none' }
 const editingAtom = atom({ plugin: 'session-board', key: 'editing' } as const, NOT_EDITING, {
-  shape: 'editing-1',
+  shape: 'editing-2',
 })
 const queryAtom = atom({ plugin: 'session-board', key: 'query' } as const, '')
 
@@ -562,6 +574,16 @@ async function deleteSection($: Engine, section: SidebarSection): Promise<void> 
   if (ok) await update($, editingAtom, () => NOT_EDITING)
 }
 
+/** 把子会话移到顶层：不再挂在父会话下。app 只允许本会话或本会话启动的子会话，且不能撤回。 */
+async function detachSession($: Engine, row: SessionRow): Promise<void> {
+  await act(
+    $,
+    '移到顶层',
+    () => callRaw($, MCP_SERVER, TOOL_DETACH, { session_id: idArg(row) }),
+    { row: sameRow(row, r => ({ ...r, parentId: undefined, info: r.info ? { ...r.info, detached: true } : r.info })) },
+  )
+}
+
 async function toggleCollapsed($: Engine, id: string): Promise<void> {
   const next = await update($, collapsedAtom, ids =>
     ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id],
@@ -705,6 +727,7 @@ export const register: Register = on => {
     const isSearching = query.trim() !== ''
     const tab = await read($, tabAtom)
     const expanded = await read($, expandedAtom)
+    const detailId = await read($, detailAtom)
     const statuses = await read($, statusesAtom)
     const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
 
@@ -816,32 +839,25 @@ export const register: Register = on => {
         .filter(Boolean)
         .join(' · ')
 
-    // 子会话行首的连接符，跟在父会话下面
-    const childMark = (
-      <Text size="caption" dimColor>
-        └
-      </Text>
-    )
-
     /** 两行样式：进程还在的会话。需要你的行加琥珀色边框和一行说明。 */
-    const richRow = (s: SessionRow, depth = 0) => {
+    const richRow = (s: SessionRow, depth: number, hasChildren: boolean) => {
       const pr = prBadge(s)
       const status = statusOf(s)
       const isAttention = needsYou(s)
       return (
-        <Box
-          key={`row:${s.id}`}
-          flexDirection="column"
-          borderStyle={isAttention ? 'round' : undefined}
-          borderColor={isAttention ? 'warning' : undefined}
-          paddingX={isAttention ? 1 : 0}
-          marginLeft={depth * 2}
-        >
+        <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
+          <Box
+            key={`row-body:${s.id}`}
+            flexDirection="column"
+            borderStyle={isAttention ? 'round' : undefined}
+            borderColor={isAttention ? 'warning' : undefined}
+            paddingX={isAttention ? 1 : 0}
+            hover={rowHover(s)}
+          >
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
             <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
-              {depth > 0 && childMark}
               {statusDot(s)}
-              {titleText(s, true)}
+              {titleArea(s, hasChildren)}
             </Box>
             <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
               {awaitsReply(s) && (
@@ -898,19 +914,27 @@ export const register: Register = on => {
               </Text>
             </Box>
           )}
-          {expanded === s.id && detailCard(s)}
+          </Box>
+          {expanded === s.id && rowMenu(s)}
+          {detailId === s.id && detailCard(s)}
         </Box>
       )
     }
 
     /** 一行样式：进程已停止的会话、已归档会话。 */
-    const compactRow = (s: SessionRow, depth = 0) => (
+    const compactRow = (s: SessionRow, depth: number, hasChildren: boolean) => (
       <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+        <Box
+          key={`row-body:${s.id}`}
+          flexDirection="row"
+          justifyContent="space-between"
+          alignItems="center"
+          gap={1}
+          hover={rowHover(s)}
+        >
           <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
-            {depth > 0 && childMark}
             {statusDot(s)}
-            {titleText(s, false)}
+            {titleArea(s, hasChildren)}
             {!isNarrow && s.info?.model !== undefined && (
               <Text size="caption" dimColor wrap="truncate-end">
                 {shortModel(s.info.model)}
@@ -937,24 +961,180 @@ export const register: Register = on => {
             {infoButton(s)}
           </Box>
         </Box>
-        {expanded === s.id && detailCard(s)}
+        {expanded === s.id && rowMenu(s)}
+        {detailId === s.id && detailCard(s)}
       </Box>
     )
 
     // 进程在跑的两行（标题行、项目 · 模型 · 强度和用量条），已停止的一行
-    const sessionRow = (s: SessionRow, depth = 0) =>
-      isLive(s) ? richRow(s, depth) : compactRow(s, depth)
+    const sessionRow = (s: SessionRow, depth = 0, hasChildren = false) =>
+      isLive(s) ? richRow(s, depth, hasChildren) : compactRow(s, depth, hasChildren)
 
-    /** 行右侧的「⋯」：展开或收起该会话的详情。 */
-    const infoButton = (s: SessionRow) => (
-      <Button
-        key={`info:${s.id}`}
-        label={expanded === s.id ? '▴' : '⋯'}
-        plain
-        dimColor
-        onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
-      />
+    // 桌面端：悬停整行时显示浅灰底和「⋯」，和原生侧边栏一样；其他端没有悬停，「⋯」常显
+    const canHover = e.surface === 'desktop'
+    const rowHover = (s: SessionRow) =>
+      canHover ? { scope: `row:${s.id}`, backgroundColor: ROW_HOVER_COLOR } : undefined
+
+    /** 行右侧的「⋯」：展开或收起该会话的操作菜单。 */
+    const infoButton = (s: SessionRow) => {
+      const button = (
+        <Button
+          key={`info:${s.id}`}
+          label="⋯"
+          plain
+          dimColor
+          onPress={() => update($, expandedAtom, id => (id === s.id ? '' : s.id))}
+        />
+      )
+      if (!canHover || expanded === s.id) return button
+      return (
+        <Box key={`info-wrap:${s.id}`} display="none" hover={{ scope: `row:${s.id}`, display: 'flex' }}>
+          {button}
+        </Box>
+      )
+    }
+
+    /**
+     * 标题：平时点一下跳到该会话；改名时原地换成输入框（回车保存，✕ 取消）。
+     * 有子会话的，标题后面一个折叠箭头，和原生一样。
+     */
+    const titleArea = (s: SessionRow, hasChildren: boolean) => {
+      if (editing.kind === 'rename-session' && editing.id === s.id) {
+        return (
+          <Box key={`rename-box:${s.id}`} flexDirection="row" alignItems="center" gap={1} flexGrow={1} flexShrink={1} minWidth={0}>
+            <Box flexGrow={1} flexShrink={1} minWidth={0}>
+              <Input
+                key={`rename:${s.id}`}
+                value={editing.text}
+                submitLabel="保存"
+                autoFocus
+                onInput={text => update($, editingAtom, (): Editing => ({ kind: 'rename-session', id: s.id, text }))}
+                onSubmit={text => renameSession($, s, text)}
+              />
+            </Box>
+            <Button key={`rename-cancel:${s.id}`} label="✕" plain dimColor onPress={() => update($, editingAtom, () => NOT_EDITING)} />
+          </Box>
+        )
+      }
+      const foldId = `${FOLD_PREFIX}${s.id}`
+      return (
+        <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+          <Box flexShrink={1} minWidth={0}>
+            {titleText(s, true)}
+          </Box>
+          {hasChildren && (
+            <Button
+              key={`fold:${s.id}`}
+              label={collapsed.includes(foldId) ? '›' : '⌄'}
+              plain
+              dimColor
+              onPress={() => toggleCollapsed($, foldId)}
+            />
+          )}
+        </Box>
+      )
+    }
+
+    // 菜单里的一项：整行可点的文字按钮，右边可带一个灰色提示（› 表示还有下一级）
+    const menuItem = (key: string, label: string, onPress: () => unknown, hint?: string) => (
+      <Box key={`item:${key}`} flexDirection="row" justifyContent="space-between" alignItems="center">
+        <Button key={key} label={label} plain onPress={onPress} />
+        {hint !== undefined && (
+          <Text size="caption" dimColor>
+            {hint}
+          </Text>
+        )}
+      </Box>
     )
+
+    const menuDivider = (key: string) =>
+      Svg ? (
+        <Svg key={`divider:${key}`} source={MENU_DIVIDER} alt="" height={2} />
+      ) : (
+        <Text key={`divider:${key}`} dimColor>
+          ─
+        </Text>
+      )
+
+    const closeMenu = () => update($, expandedAtom, () => '')
+
+    /**
+     * 点「⋯」在行下方展开的菜单，项目和原生侧边栏的会话菜单对应：
+     * 置顶、重命名、移到分区 ›、移到顶层，以及原有的详情。插件面板没有浮层，只能展开在行下方。
+     */
+    const rowMenu = (s: SessionRow) => {
+      const isMoving = editing.kind === 'move' && editing.id === s.id
+      const isConfirmingDetach = editing.kind === 'detach' && editing.id === s.id
+      const current =
+        s.groupId !== undefined && manualSections.some(sec => sec.id === s.groupId) ? s.groupId : UNGROUPED_ID
+      const ungrouped = sections.find(sec => sec.kind === 'sessions') ?? sectionsFromRows([]).at(-1)!
+      const targets = [...manualSections, ungrouped]
+      // app 只允许把本会话、或本会话启动的子会话移到顶层
+      const parent = parentOf(s)
+      const canDetach = parent !== undefined && (s.isSelf || parent === selfId)
+      return (
+        <Box key={`menu:${s.id}`} flexDirection="column" marginLeft={2} marginY={1} paddingX={1} borderStyle="round">
+          {!s.isArchived &&
+            menuItem(`pin:${s.id}`, s.isPinned ? '取消置顶' : '置顶', async () => {
+              await closeMenu()
+              await setPinned($, s, !s.isPinned)
+            })}
+          {!s.isArchived &&
+            menuItem(`rename-open:${s.id}`, '重命名', async () => {
+              await closeMenu()
+              await update($, editingAtom, (): Editing => ({ kind: 'rename-session', id: s.id, text: s.title }))
+            })}
+          {!s.isArchived && menuDivider(`a:${s.id}`)}
+          {!s.isArchived &&
+            menuItem(
+              `move-open:${s.id}`,
+              '移到分区',
+              () => update($, editingAtom, (): Editing => (isMoving ? NOT_EDITING : { kind: 'move', id: s.id })),
+              isMoving ? '⌄' : '›',
+            )}
+          {isMoving &&
+            targets.map(sec =>
+              menuItem(
+                `move:${s.id}:${sec.id}`,
+                `${sec.id === current ? '✓ ' : '\u3000 '}${sectionLabel(sec)}`,
+                async () => {
+                  await update($, editingAtom, () => NOT_EDITING)
+                  await closeMenu()
+                  if (sec.id !== current) await moveToSection($, s, sec)
+                },
+              ),
+            )}
+          {canDetach && !s.isArchived && (
+            isConfirmingDetach ? (
+              <Box key={`detach-confirm-row:${s.id}`} flexDirection="row" gap={1} alignItems="center">
+                <Text size="caption" color="warning" wrap="wrap">
+                  移到顶层后不能撤回
+                </Text>
+                <Button key={`detach-confirm:${s.id}`} label="确认" variant="primary" onPress={async () => {
+                  await update($, editingAtom, () => NOT_EDITING)
+                  await closeMenu()
+                  await detachSession($, s)
+                }} />
+                <Button key={`detach-cancel:${s.id}`} label="取消" plain onPress={() => update($, editingAtom, () => NOT_EDITING)} />
+              </Box>
+            ) : (
+              menuItem(`detach:${s.id}`, '移到顶层', () =>
+                update($, editingAtom, (): Editing => ({ kind: 'detach', id: s.id })),
+              )
+            )
+          )}
+          {!s.isArchived && menuDivider(`b:${s.id}`)}
+          {menuItem(`detail-toggle:${s.id}`, detailId === s.id ? '收起详情' : '详情', async () => {
+            await closeMenu()
+            await update($, detailAtom, id => (id === s.id ? '' : s.id))
+          })}
+          {menuItem(`copy:${s.id}`, '复制会话 ID', async () => {
+            await $.ui.copy({ text: s.id, surface: e.surface })
+            await closeMenu()
+          })}
+        </Box>
+      )
+    }
 
     const field = (label: string, value: string | undefined) =>
       value === undefined || value === '' ? null : (
@@ -981,50 +1161,7 @@ export const register: Register = on => {
             ? '空闲（进程运行中）'
             : '已停止'
 
-    /** 详情卡片顶部：改名、置顶、移到分区，都直接改 app 原生侧边栏的数据。 */
-    const sessionActions = (s: SessionRow) => {
-      const draft =
-        editing.kind === 'rename-session' && editing.id === s.id ? editing.text : s.title
-      const current = s.groupId !== undefined && manualSections.some(sec => sec.id === s.groupId)
-        ? s.groupId
-        : UNGROUPED_ID
-      const ungrouped = sections.find(sec => sec.kind === 'sessions') ?? sectionsFromRows([]).at(-1)!
-      const targets = [...manualSections, ungrouped]
-      return (
-        <Box key={`actions:${s.id}`} flexDirection="column" gap={1}>
-          <Input
-            key={`rename:${s.id}`}
-            label="名称"
-            value={draft}
-            submitLabel="改名"
-            onInput={text => update($, editingAtom, (): Editing => ({ kind: 'rename-session', id: s.id, text }))}
-            onSubmit={text => renameSession($, s, text)}
-          />
-          <Box flexDirection="row" gap={1} alignItems="center">
-            <Button
-              key={`pin:${s.id}`}
-              label={s.isPinned ? '取消置顶' : '置顶'}
-              variant="secondary"
-              onPress={() => setPinned($, s, !s.isPinned)}
-            />
-            <Box flexGrow={1} flexShrink={1} minWidth={0}>
-              <Select
-                key={`move:${s.id}`}
-                label="分区"
-                value={current}
-                options={targets.map(sec => ({ value: sec.id, label: sectionLabel(sec) }))}
-                onSelect={id => {
-                  const target = targets.find(sec => sec.id === id)
-                  if (target && id !== current) void moveToSection($, s, target)
-                }}
-              />
-            </Box>
-          </Box>
-        </Box>
-      )
-    }
-
-    /** 点「⋯」后在行下方展开的详情卡片。 */
+    /** 菜单里点「详情」后在行下方展开的详情卡片。 */
     const detailCard = (s: SessionRow) => {
       const info = s.info
       const createdAt = formatDateTime(info?.createdAt)
@@ -1047,7 +1184,6 @@ export const register: Register = on => {
           borderStyle="round"
           borderColor="claude"
         >
-          {!s.isArchived && sessionActions(s)}
           <Box flexDirection="column">
             {field('状态', statusText(s))}
             {field('模型', shortModel(info?.model))}
@@ -1104,14 +1240,6 @@ export const register: Register = on => {
             </Box>
           )}
 
-          <Box flexDirection="row">
-            <Button
-              key={`copy:${s.id}`}
-              label="复制会话 ID"
-              variant="secondary"
-              onPress={press => $.ui.copy({ text: s.id, surface: press.surface })}
-            />
-          </Box>
         </Box>
       )
     }
@@ -1208,8 +1336,8 @@ export const register: Register = on => {
     }
 
     /**
-     * 分区标题：左边折叠箭头（按钮），右边分区名和数量（小号灰字，同原生的分区标题）；
-     * 自建分区右侧有「⋯」管理。桌面端按钮里的文字样式不生效，所以名字不放进按钮。
+     * 分区标题，和原生一样：小号灰字的名字，后面一个折叠箭头；折叠时在名字后标出数量。
+     * 自建分区右侧有「⋯」管理（桌面端悬停时才显示）。桌面端按钮里的文字样式不生效，所以名字不放进按钮。
      */
     const sectionHeader = (
       id: string,
@@ -1217,30 +1345,62 @@ export const register: Register = on => {
       count: number,
       options: { isCollapsed: boolean; color?: 'claude' | 'warning'; menu?: ReturnType<typeof Button> },
     ) => (
-      <Box key={`header:${id}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+      <Box
+        key={`header:${id}`}
+        flexDirection="row"
+        justifyContent="space-between"
+        alignItems="center"
+        gap={1}
+        marginTop={1}
+        hover={canHover ? { scope: `header:${id}` } : undefined}
+      >
         <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+          <Text size="caption" weight="medium" color={options.color} dimColor={options.color === undefined} wrap="truncate-end">
+            {label}
+          </Text>
+          {options.isCollapsed && (
+            <Text size="caption" tabular dimColor>
+              {count}
+            </Text>
+          )}
           <Button
             key={`toggle:${id}`}
-            label={options.isCollapsed ? '▸' : '▾'}
+            label={options.isCollapsed ? '›' : '⌄'}
             plain
             dimColor
             onPress={() => toggleCollapsed($, id)}
           />
-          <Text size="caption" weight="semibold" color={options.color} dimColor={options.color === undefined} wrap="truncate-end">
-            {label}
-          </Text>
-          <Text size="caption" tabular dimColor>
-            {count}
-          </Text>
         </Box>
-        {options.menu}
+        {options.menu &&
+          (canHover && !(editing.kind === 'section' && editing.id === id) ? (
+            <Box key={`header-menu:${id}`} display="none" hover={{ scope: `header:${id}`, display: 'flex' }}>
+              {options.menu}
+            </Box>
+          ) : (
+            options.menu
+          ))}
       </Box>
     )
 
+    /** 去掉折叠起来的父会话下的各级子会话，并标出哪些会话下面有子会话。搜索时都展开。 */
+    const unfoldedNodes = (nodes: readonly TreeNode[]) => {
+      const shown: (TreeNode & { hasChildren: boolean })[] = []
+      let foldedDepth = Infinity
+      nodes.forEach((node, index) => {
+        if (node.depth > foldedDepth) return
+        foldedDepth = Infinity
+        const hasChildren = (nodes[index + 1]?.depth ?? -1) > node.depth
+        shown.push({ ...node, hasChildren })
+        if (hasChildren && !isSearching && collapsed.includes(`${FOLD_PREFIX}${node.row.id}`)) foldedDepth = node.depth
+      })
+      return shown
+    }
+
     /** 一组会话：子会话缩进挂在父会话下，按设置分时间段，每次显示 LIST_PAGE 个。 */
-    const sessionList = (id: string, chunks: SectionChunk[]) => {
+    const sessionList = (id: string, sectionChunks: SectionChunk[]) => {
       const limit = isSearching ? Infinity : (sectionShown[id] ?? LIST_PAGE)
       let budget = limit
+      const chunks = sectionChunks.map(chunk => ({ ...chunk, nodes: unfoldedNodes(chunk.nodes) }))
       const total = chunks.reduce((n, chunk) => n + chunk.nodes.length, 0)
       return (
         <Box key={`list:${id}`} flexDirection="column">
@@ -1257,7 +1417,7 @@ export const register: Register = on => {
                     </Text>
                   </Box>
                 )}
-                {nodes.map(node => sessionRow(node.row, node.depth))}
+                {nodes.map(node => sessionRow(node.row, node.depth, node.hasChildren))}
               </Box>
             )
           })}
