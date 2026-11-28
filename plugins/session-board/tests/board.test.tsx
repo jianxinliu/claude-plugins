@@ -321,7 +321,7 @@ async function header(ui: { find: (q: { key: string }) => Promise<{ text: string
   return (await ui.find({ key: `header:${id}` }))?.text
 }
 
-test('活跃：进行中在最前，其后置顶、自建分区、未分组按时间；子会话挂在父会话下；一行一个', async ($, on) => {
+test('活跃：进行中在最前，其后置顶、自建分区、未分组按时间；子会话挂在父会话下', async ($, on) => {
   const calls: Call[] = []
   mockService(on, calls)
 
@@ -369,12 +369,13 @@ test('活跃：进行中在最前，其后置顶、自建分区、未分组按�
   const dots = (await ui.findAll({ type: 'Svg' })).filter(s => s.props.alt === '工作中')
   expect(dots.length).toBe(2)
 
-  // 一行一个：状态点、标题、（用量过半时的）百分比、时间、⋯；模型、PR、用量条不在行里
-  expect(child?.text).toBe('└●进程在跑的空闲会话85%30分⋯')
-  expect((await ui.find({ key: 'row:local_busy' }))?.text).toBe('工作中的会话1分⋯')
-  expect((await ui.find({ key: 'row:local_idle' }))?.text).toBe('已停止的会话1小时⋯')
-  expect(all).not.toContain('PR #97 进行中')
-  expect((await ui.findAll({ type: 'Svg' })).some(s => String(s.props.alt).startsWith('上下文'))).toBe(false)
+  // 进程在跑的两行（项目 · 模型 · 强度、PR、用量条），已停止的一行
+  expect(all).toContain('w · Opus 5.5 · 1M · 高')
+  expect(all).toContain('tpa · Opus 5.5 · 1M · 超高')
+  expect(all).toContain('PR #97 进行中')
+  expect(all).toContain('85% · 850k')
+  expect(all).toContain('Sonnet 5.5')
+  expect(all).toContain('1小时')
 
   // 已停止的会话不取用量
   const usageIds = calls.filter(c => c.tool === 'get_usage').map(c => c.args.session_id)
@@ -854,6 +855,28 @@ test('搜索按标题、项目、分支、PR 过滤，清除后恢复', async ($
   expect(await ui.find({ key: 'clear-search' })).toBeUndefined()
   expect((await ui.find({ key: 'tab-button:active' }))?.text).toBe('活跃 6')
   expect(await ui.find({ key: 'row:local_old' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('窄面板隐藏项目、分支和 PR，只留模型、强度和百分比', async ($, on) => {
+  mockService(on, [])
+
+  const ui = await $.ui.mount({
+    ...PANE,
+    props: { ...PANE.props, bodyColumns: 30 },
+    surface: 'desktop',
+  })
+  await ui.press({ key: 'refresh' })
+
+  const row = await ui.find({ key: 'row:local_run' })
+  const rowText = row?.text ?? ''
+  expect(rowText).toContain('Opus 5.5 · 1M · 超高')
+  expect(rowText.split('状态')[0]).not.toContain('PR #97')
+  expect(rowText.split('状态')[0]).not.toContain('tpa · ')
+  expect(await texts(ui)).toContain('85%')
+  // 已停止的一行不带模型
+  const idleRow = (await ui.find({ key: 'row:local_idle' }))?.text ?? ''
+  expect(idleRow.split('状态')[0]).not.toContain('Sonnet')
   await ui.unmount()
 })
 

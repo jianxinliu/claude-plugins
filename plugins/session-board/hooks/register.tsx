@@ -18,6 +18,7 @@ import {
   TOOL_UNARCHIVE,
   TOOL_USAGE,
   applyMemo,
+  baseName,
   contextBarSvg,
   contextColor,
   formatAgo,
@@ -84,6 +85,8 @@ const RECENT_DAYS = 14
 const LIST_LIMITS = [100, 50] as const
 // 停止的会话每次刷新最多补查这么多个的详情，避免首次打开时一下发上百个请求
 const INFO_BATCH = 15
+// 面板窄于这个列数时隐藏项目、分支和 PR
+const NARROW_COLUMNS = 44
 // 每个分区、已归档每次显示的条数
 const LIST_PAGE = 20
 // $.store 的键：各会话最后一次上下文读数；各会话的 get_session 详情
@@ -703,6 +706,7 @@ export const register: Register = on => {
     const tab = await read($, tabAtom)
     const expanded = await read($, expandedAtom)
     const statuses = await read($, statusesAtom)
+    const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
 
     const now = meta.fetchedAt
     const visible = sessions
@@ -755,42 +759,31 @@ export const register: Register = on => {
           : `通知：${status.text ?? ''}`
 
     /** 点标题在 app 里切到该会话。 */
-    // 桌面端按钮里的 Text 样式不生效，只能靠按钮自己的 dimColor 区分
-    const titleText = (s: SessionRow) => (
-      <Button
-        key={`open:${s.id}`}
-        plain
-        dimColor={s.isArchived}
-        onPress={press => openSession($, s, press.surface)}
-      >
-        <Text wrap="truncate-end">{s.title}</Text>
+    const titleText = (s: SessionRow, isBold: boolean) => (
+      <Button key={`open:${s.id}`} plain onPress={press => openSession($, s, press.surface)}>
+        <Text weight={isBold ? 'semibold' : 'regular'} dimColor={s.isArchived} wrap="truncate-end">
+          {s.title}
+        </Text>
       </Button>
     )
 
-    /** 行首的状态点：需要你琥珀、工作中橙色（都会动）、进程在跑绿色，已停止不画；占固定宽度让标题对齐。 */
     const statusDot = (s: SessionRow) => {
-      const dot = needsYou(s) ? (
-        Svg ? (
-          <Svg source={pulseDotSvg(ATTENTION_COLOR)} alt="需要你" width={10} height={10} />
+      if (needsYou(s)) {
+        return Svg ? (
+          <Svg source={pulseDotSvg(ATTENTION_COLOR)} alt="需要你" width={12} height={12} />
         ) : (
           <Text color="warning">!</Text>
         )
-      ) : isBusy(s) ? (
-        Svg ? (
-          <Svg source={pulseDotSvg(WORKING_COLOR)} alt="工作中" width={10} height={10} />
+      }
+      if (isBusy(s)) {
+        return Svg ? (
+          <Svg source={pulseDotSvg(WORKING_COLOR)} alt="工作中" width={12} height={12} />
         ) : (
           <Text color="claude">●</Text>
         )
-      ) : isLive(s) ? (
-        <Text size="caption" color="success">
-          ●
-        </Text>
-      ) : null
-      return (
-        <Box width={2} flexShrink={0} alignItems="center" justifyContent="center">
-          {dot}
-        </Box>
-      )
+      }
+      if (isLive(s)) return <Text color="success">●</Text>
+      return <Text color={s.isArchived ? 'inactive' : 'subtle'}>○</Text>
     }
 
     const contextBar = (ctx: ContextUsage, isStale: boolean) => {
@@ -814,6 +807,15 @@ export const register: Register = on => {
       )
     }
 
+    const modelLine = (s: SessionRow) =>
+      [
+        isNarrow ? undefined : baseName(s.cwd),
+        shortModel(s.info?.model),
+        effortLabel(s.info?.effort),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+
     // 子会话行首的连接符，跟在父会话下面
     const childMark = (
       <Text size="caption" dimColor>
@@ -821,68 +823,127 @@ export const register: Register = on => {
       </Text>
     )
 
-    /** 行尾的简短状态：需要你说明在等什么，否则回合刚结束的标「待回复」。 */
-    const rowBadge = (s: SessionRow) => {
+    /** 两行样式：进程还在的会话。需要你的行加琥珀色边框和一行说明。 */
+    const richRow = (s: SessionRow, depth = 0) => {
+      const pr = prBadge(s)
       const status = statusOf(s)
-      if (needsYou(s) && status) {
-        return (
-          <Text size="caption" color="warning" wrap="truncate-end">
-            {attentionText(status)}
-          </Text>
-        )
-      }
-      if (awaitsReply(s)) {
-        return (
-          <Text size="caption" color="suggestion">
-            待回复
-          </Text>
-        )
-      }
-      return null
-    }
-
-    /**
-     * 一行一个会话，和原生侧边栏一样：状态点、标题，行尾是状态说明、时间和「⋯」。
-     * 上下文用量过半才在行尾标出；模型、PR、用量条等都在「⋯」展开的详情里。
-     */
-    const sessionRow = (s: SessionRow, depth = 0) => {
-      const ctx = s.context
-      const isContextHigh = ctx !== undefined && isLive(s) && contextColor(ctx) !== 'success'
+      const isAttention = needsYou(s)
       return (
-        <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
+        <Box
+          key={`row:${s.id}`}
+          flexDirection="column"
+          borderStyle={isAttention ? 'round' : undefined}
+          borderColor={isAttention ? 'warning' : undefined}
+          paddingX={isAttention ? 1 : 0}
+          marginLeft={depth * 2}
+        >
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-            <Box flexDirection="row" alignItems="center" flexShrink={1} minWidth={0}>
+            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
               {depth > 0 && childMark}
               {statusDot(s)}
-              <Box flexShrink={1} minWidth={0}>
-                {titleText(s)}
-              </Box>
+              {titleText(s, true)}
             </Box>
             <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
-              {rowBadge(s)}
-              {isContextHigh && (
-                <Text size="caption" tabular color={contextColor(ctx)} dimColor={s.isContextStale === true}>
-                  {ctx.percentUsed}%
+              {awaitsReply(s) && (
+                <Text size="caption" color="suggestion">
+                  待回复
                 </Text>
               )}
               <Text size="caption" dimColor>
                 {s.isSelf ? '当前' : formatAgo(s.lastActivityAt, now)}
               </Text>
-              {s.isArchived && (
-                <Button
-                  key={`unarchive:${s.id}`}
-                  label="↺ 恢复"
-                  variant="secondary"
-                  onPress={() => pressUnarchive($, s)}
-                />
-              )}
               {infoButton(s)}
             </Box>
           </Box>
+          {isAttention && status && (
+            <Box paddingLeft={2}>
+              <Text size="caption" weight="semibold" color="warning" wrap="truncate-end">
+                {attentionText(status)}
+              </Text>
+            </Box>
+          )}
+          <Box flexDirection="row" justifyContent="space-between" gap={1} paddingLeft={2}>
+            <Box flexDirection="row" gap={1} flexShrink={1} minWidth={0}>
+              <Text size="caption" dimColor wrap="truncate-end">
+                {modelLine(s)}
+              </Text>
+              {pr && !isNarrow && (
+                <Text size="caption" color={pr.color} wrap="truncate-end">
+                  {pr.text}
+                </Text>
+              )}
+            </Box>
+            {s.context && (
+              <Box flexShrink={0}>
+                <Text
+                  size="caption"
+                  weight="medium"
+                  tabular
+                  color={contextColor(s.context)}
+                  dimColor={s.isContextStale === true}
+                >
+                  {isNarrow
+                    ? `${s.context.percentUsed}%`
+                    : `${s.context.percentUsed}% · ${formatTokens(s.context.tokensUsed)}`}
+                </Text>
+              </Box>
+            )}
+          </Box>
+          {s.context ? (
+            <Box paddingLeft={2}>{contextBar(s.context, s.isContextStale === true)}</Box>
+          ) : (
+            <Box paddingLeft={2}>
+              <Text size="caption" dimColor>
+                上下文暂无读数
+              </Text>
+            </Box>
+          )}
           {expanded === s.id && detailCard(s)}
         </Box>
       )
     }
+
+    /** 一行样式：进程已停止的会话、已归档会话。 */
+    const compactRow = (s: SessionRow, depth = 0) => (
+      <Box key={`row:${s.id}`} flexDirection="column" marginLeft={depth * 2}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1} minWidth={0}>
+            {depth > 0 && childMark}
+            {statusDot(s)}
+            {titleText(s, false)}
+            {!isNarrow && s.info?.model !== undefined && (
+              <Text size="caption" dimColor wrap="truncate-end">
+                {shortModel(s.info.model)}
+              </Text>
+            )}
+          </Box>
+          <Box flexDirection="row" gap={1} flexShrink={0} alignItems="center">
+            {s.context && (
+              <Text size="caption" tabular color={contextColor(s.context)} dimColor>
+                {s.context.percentUsed}%
+              </Text>
+            )}
+            <Text size="caption" dimColor>
+              {formatAgo(s.lastActivityAt, now)}
+            </Text>
+            {s.isArchived && (
+              <Button
+                key={`unarchive:${s.id}`}
+                label="↺ 恢复"
+                variant="secondary"
+                onPress={() => pressUnarchive($, s)}
+              />
+            )}
+            {infoButton(s)}
+          </Box>
+        </Box>
+        {expanded === s.id && detailCard(s)}
+      </Box>
+    )
+
+    // 进程在跑的两行（标题行、项目 · 模型 · 强度和用量条），已停止的一行
+    const sessionRow = (s: SessionRow, depth = 0) =>
+      isLive(s) ? richRow(s, depth) : compactRow(s, depth)
 
     /** 行右侧的「⋯」：展开或收起该会话的详情。 */
     const infoButton = (s: SessionRow) => (
@@ -1008,8 +1069,7 @@ export const register: Register = on => {
           </Box>
 
           {ctx && (
-            <Box flexDirection="column" gap={1}>
-              {contextBar(ctx, s.isContextStale === true)}
+            <Box flexDirection="column">
               <Text size="caption" dimColor wrap="wrap">
                 上下文 {ctx.percentUsed}% · {formatTokens(ctx.tokensUsed)} /{' '}
                 {formatTokens(ctx.contextWindow)}
