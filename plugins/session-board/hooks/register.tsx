@@ -1352,7 +1352,6 @@ export const register: Register = on => {
         flexDirection="row"
         alignItems="center"
         gap={1}
-        marginTop="sm"
         hover={canHover ? { scope: `header:${id}`, backgroundColor: ROW_HOVER_COLOR } : undefined}
       >
         <Box flexDirection="column" alignItems="stretch" flexGrow={1} flexShrink={1} minWidth={0} paddingY="xs">
