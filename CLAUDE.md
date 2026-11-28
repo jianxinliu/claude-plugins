@@ -38,6 +38,7 @@ claude plugin validate .
 - **`prompt.compose` 钩子会被内置的 `cc-plugin-sec-default` 跳过**，mod 改不了系统提示；要教模型格式，放进插件自带的技能（`skills/<名字>/SKILL.md`）。
 - **只有 `Button` 和 `Markdown` 里的链接能响应点击**，`Box` 不行。桌面端的 `plain` Button 画成无边框文字，可以把标题、提示、预览都放进去当整块可点区域。
 - **桌面端的 `Button` 设了 `label` 就只画 label 文字**，里面带样式的 `Text` 不显示（lucid 实测）；要显示里面的内容就别写 `label`，引擎会用里面的文字补上。`Code` 代码块自带复制图标。
+  - 不写 `label` 时也只取里面的**文字**，`Text` 的颜色、字号、粗细、`dimColor` 在桌面端都不生效（session-board 实测，2026-11-28：分区标题里的橙色箭头和灰色数量都画成了默认样式）。要分层次，就把带样式的 `Text` 放在按钮外面；按钮自己能用的只有 `dimColor`（平时变淡、悬停恢复）和 `variant`。
 - `e.viewport.columns` 是字符列数，不是像素；桌面端一列约 8 CSS 像素（lucid 用截图里正文字号核对过）。更多见 `plugins/lucid/README.md` 的「已踩过的坑」。
 
 - **同一会话里装了正式版、又加载了开发版（dev-mods），两者都处理同一种内容时，正式版先画**，开发版拿不到（lucid 实测，2026-11-27）。让用户验收开发版之前，先看 `~/.claude/plugins/cache/<市场>/<插件>/<版本>/.in_use/` 里有没有本会话的进程号（`$PPID`），确认会话实际在跑哪个版本；正式版也认识这种代码块时，给开发版加一个只有它认识的别名（如 ` ```steps-dev `）来验收。会话进程会自己重启（不用重启 app），重启后就换成正式安装的最新缓存。
