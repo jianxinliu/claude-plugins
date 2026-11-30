@@ -1333,6 +1333,55 @@ test('平时只取最近活动的一批合并进快照：其余沿用，已停�
   await ui.unmount()
 })
 
+/** 终端里的 Claude Code：引擎找不到桌面 app 的会话服务时，$.mcp.call 的报错。 */
+const NO_SERVICE = (tool: string) =>
+  new Error(`$.mcp.call: no connected MCP tool "${tool}" on a server named "ccd_session_mgmt"`)
+
+test('终端里连不上会话服务：不刷新、不抢租约、不自动打开面板；/sessions 和面板都说明只在桌面端可用', async ($, on) => {
+  const calls: Call[] = []
+  const { clock, store } = mockService(on, calls, {
+    store: { 'pane-open': true, snapshot: snapshot(NOW - 600_000) },
+    override: tool => NO_SERVICE(tool),
+  })
+  const opened = await startSession($, on)
+  await clock.advance(120_000)
+
+  expect(opened).toEqual([])
+  expect(calls.filter(c => c.tool !== 'get_session')).toEqual([])
+  expect(store['refresh-lease']).toBeUndefined()
+  // 重试有间隔（最长 1 分钟），不是每 5 秒一次
+  expect(calls.length).toBeLessThanOrEqual(8)
+
+  const result = await $.command.run({ command: 'sessions', args: '' } as never)
+  expect(JSON.stringify(result)).toContain('只在 Claude 桌面 app 里可用')
+  expect(opened).toEqual([])
+  expect(store['pane-open']).toBe(true)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await texts(ui)).toEqual(['会话面板只在 Claude 桌面 app 里可用：这里连不上 app 的会话服务。'])
+  await ui.unmount()
+
+})
+
+test('桌面 app 刚启动时会话服务还没连上：连上后恢复刷新', async ($, on) => {
+  const calls: Call[] = []
+  let isConnected = false
+  const { clock } = mockService(on, calls, {
+    store: { snapshot: snapshot(NOW - 600_000) },
+    override: tool => (isConnected ? undefined : NO_SERVICE(tool)),
+  })
+  await startSession($, on)
+  await clock.advance(10_000)
+  expect(calls.some(c => c.tool === 'list_sessions')).toBe(false)
+
+  isConnected = true
+  await clock.advance(70_000)
+  expect(calls.some(c => c.tool === 'list_sessions')).toBe(true)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await texts(ui)).some(t => t.includes('只在 Claude 桌面 app 里可用'))).toBe(false)
+  await ui.unmount()
+})
+
 test('用户关掉过面板后，新会话不再自动打开', async ($, on) => {
   const { clock } = mockService(on, [], { store: { 'pane-open': false, snapshot: snapshot(NOW) } })
   const opened = await startSession($, on)

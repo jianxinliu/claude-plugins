@@ -165,6 +165,9 @@ const collapsedAtom = atom(
 )
 // 展开了详情卡片的会话；空串表示没有
 const detailAtom = atom({ plugin: 'session-board', key: 'detail' } as const, '')
+// true：本会话连不上会话服务（终端里），面板只显示一行说明
+const unavailableAtom = atom({ plugin: 'session-board', key: 'unavailable' } as const, false)
+const UNAVAILABLE_TEXT = '会话面板只在 Claude 桌面 app 里可用：这里连不上 app 的会话服务。'
 const NOT_EDITING: Editing = { kind: 'none' }
 const editingAtom = atom({ plugin: 'session-board', key: 'editing' } as const, NOT_EDITING, {
   shape: 'editing-2',
@@ -312,6 +315,10 @@ const instanceId = `instance-${Math.random().toString(36).slice(2)}`
 const IDENTIFY_MAX_DELAY_MS = 5 * 60_000
 let identifyRetryAt = 0
 let identifyDelay = TICK_MS
+// 会话服务（ccd_session_mgmt、ccd_sidebar）由桌面 app 提供；终端里的 Claude Code 没有。
+// 连不上时不刷新、不抢租约、不自动打开面板。桌面 app 刚启动时服务可能还没连上，所以隔一会儿再查，最长 1 分钟
+const NO_SERVICE_MAX_DELAY_MS = 60_000
+let hasService = true
 
 /** 把共享快照放进本会话的状态；「当前」按本会话的 id 重新标。 */
 async function adopt($: Engine, snap: Snapshot): Promise<void> {
@@ -373,15 +380,15 @@ async function pullStatuses($: Engine): Promise<void> {
  */
 async function tick($: Engine): Promise<void> {
   const now = await $.clock.now()
-  // 启动时没认出自己（会话服务还没就绪）就再试，否则上报不了状态、也认不出「当前」；
-  // 没有会话服务的地方（终端里的会话）一直认不出，间隔逐次加倍，最长 5 分钟
+  // 启动时没认出自己（会话服务还没就绪）就再试，否则上报不了状态、也认不出「当前」；间隔逐次加倍
   if (selfId === '' && now >= identifyRetryAt) {
     await identifySelf($)
     if (selfId === '') {
-      identifyDelay = Math.min(identifyDelay * 2, IDENTIFY_MAX_DELAY_MS)
+      identifyDelay = Math.min(identifyDelay * 2, hasService ? IDENTIFY_MAX_DELAY_MS : NO_SERVICE_MAX_DELAY_MS)
       identifyRetryAt = now + identifyDelay
     }
   }
+  if (!hasService) return
   await pullStatuses($)
   await pullCollapsed($)
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
@@ -399,13 +406,33 @@ async function tick($: Engine): Promise<void> {
 }
 
 /** 会话启动时：先认出自己、摆上共享快照（立即有内容），再按用户上次的选择决定是否打开面板。 */
+/** 引擎说「没有这个服务 / 工具」时的报错，例如终端里的 Claude Code。 */
+function isNoServiceError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return /no connected MCP tool|no connected MCP server|server named "ccd_(session_mgmt|sidebar)"/i.test(message)
+}
+
+/** 认出本会话，并顺带判断有没有会话服务。 */
 async function identifySelf($: Engine): Promise<void> {
-  const self = toRow(await callService($, TOOL_GET, { session_id: 'self' }).catch(() => undefined), true)
-  if (self) selfId = self.id
+  try {
+    const self = toRow(await callService($, TOOL_GET, { session_id: 'self' }), true)
+    await setHasService($, true)
+    if (self) selfId = self.id
+  } catch (err) {
+    if (isNoServiceError(err)) await setHasService($, false)
+  }
+}
+
+async function setHasService($: Engine, value: boolean): Promise<void> {
+  if (hasService === value) return
+  hasService = value
+  await update($, unavailableAtom, () => !value)
 }
 
 async function start($: Engine): Promise<void> {
   await identifySelf($)
+  // 没有会话服务（终端里）：不摆快照、不自动打开面板；/sessions 会说明只在桌面端可用
+  if (!hasService) return
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap !== undefined) await adopt($, snap)
   await pullCollapsed($)
@@ -487,6 +514,10 @@ async function refresh($: Engine): Promise<void> {
     await adopt($, snap)
     await pruneCollapsed($, sections, applied.rows)
   } catch (err) {
+    if (isNoServiceError(err)) {
+      await setHasService($, false)
+      return
+    }
     const error = err instanceof Error ? err.message : String(err)
     await update($, metaAtom, meta => ({ ...meta, error }))
   } finally {
@@ -757,6 +788,8 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'sessions' }, async $ => {
+    if (!hasService) await identifySelf($)
+    if (!hasService) return { text: UNAVAILABLE_TEXT }
     await $.store.set(PANE_OPEN_KEY, true)
     await $.ui.open({ id: PANE, title: PANE_TITLE })
     void tick($)
@@ -766,7 +799,8 @@ export const register: Register = on => {
 
   // 用户手动关掉面板后，之后启动的会话不再自动打开；/sessions 重新打开
   on('ui.close', async ($, e, next) => {
-    if (e.id === PANE && e.origin.kind === 'person') await $.store.set(PANE_OPEN_KEY, false)
+    // 「是否自动打开」各会话共用：只记桌面端的选择，终端里关掉不影响桌面端
+    if (e.id === PANE && e.origin.kind === 'person' && hasService) await $.store.set(PANE_OPEN_KEY, false)
     return next(e)
   })
 
@@ -824,6 +858,15 @@ export const register: Register = on => {
     const { Box, Text, Button, Progress, Input, Select } = table
     // 终端画不出 Svg（元素表里有这个键，但不绘制），退回文字和 Progress
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
+    if (await read($, unavailableAtom)) {
+      return (
+        <Box paddingTop={1}>
+          <Text dimColor wrap="wrap">
+            {UNAVAILABLE_TEXT}
+          </Text>
+        </Box>
+      )
+    }
     const sessions = await read($, sessionsAtom)
     const meta = await read($, metaAtom)
     const archivedShown = await read($, archivedShownAtom)

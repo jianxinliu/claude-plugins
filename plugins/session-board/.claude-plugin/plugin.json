@@ -1,6 +1,6 @@
 {
   "name": "session-board",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "侧边栏会话面板：按原生分区显示，置顶、重命名、移动分区、子会话嵌套，上下文用量，点标题跳转",
   "types": "./types/index.d.ts"
 }
