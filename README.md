@@ -17,7 +17,7 @@ claude plugin install lucid@claude-desktop-plugins --scope user
 claude plugin install cc-im-bridge@claude-desktop-plugins --scope user
 ```
 
-cc-im-bridge 从 GitHub 拉取（私有仓库，本机要有 GitHub 的 git 凭据），改了那边的代码要先推送，这里 `claude plugin update` 才拿得到。
+cc-im-bridge 从它的 GitHub 公开仓库拉取，改了那边的代码要先推送，这里 `claude plugin update` 才拿得到。
 
 ## 发布新版本
 
