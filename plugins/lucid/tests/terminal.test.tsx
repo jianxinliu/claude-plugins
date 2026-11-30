@@ -16,7 +16,7 @@ function engineDrawsText(on: On) {
 }
 
 // 测试替身：按名字给环境变量；fs.stat 按「缓存里有没有这张图」回答；记下运行的命令。
-function stubTerminal(on: On, env: Record<string, string>, opts: { cached: boolean; renderFails?: boolean }) {
+function stubTerminal(on: On, env: Record<string, string>, opts: { cached: boolean; renderFails?: boolean; png?: string }) {
   const runs: string[][] = []
   const stats: string[] = []
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/Users/someone' : env[e.name] }))
@@ -26,6 +26,7 @@ function stubTerminal(on: On, env: Record<string, string>, opts: { cached: boole
     return { value: { kind: 'file', size: 100, mtimeMs: 0, isLink: false } }
   })
   on('fs.write', () => ({ value: undefined }))
+  on('fs.read', () => ({ value: { base64: opts.png ?? ONE_PIXEL_PNG } }))
   on('process.run', (_, e) => {
     runs.push([...e.argv])
     const code = opts.renderFails && e.argv[0] === 'qlmanage' ? 1 : 0
@@ -34,6 +35,9 @@ function stubTerminal(on: On, env: Record<string, string>, opts: { cached: boole
   on('ui.log', () => ({ value: undefined }))
   return { runs, stats }
 }
+
+// 1×1 白色 PNG：引擎会校验 PNG 文件头，测试里要用真图。
+const ONE_PIXEL_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC'
 
 const ITERM = { TERM_PROGRAM: 'iTerm.app', TERM_PROGRAM_VERSION: '3.5.4' }
 const chart = (title: string) => ({ type: 'bar', title, x: ['Q1', 'Q2'], series: [{ name: '营收', data: [10, 12] }] })
@@ -81,14 +85,15 @@ test('macOS 自带终端：图表给文字版，不读缓存、不生成图片',
   await ui.unmount()
 })
 
-test('iTerm2 全屏、缓存里已有这张图：画成 Image，读缓存里的 PNG 文件', async ($, on) => {
+test('iTerm2 全屏、缓存里已有这张图：读出 PNG 字节交给 Image（iTerm2 不读文件路径）', async ($, on) => {
   engineDrawsText(on)
-  stubTerminal(on, ITERM, { cached: true })
+  const t = stubTerminal(on, ITERM, { cached: true })
   const ui = await $.ui.mount({ ...MSG, surface: 'terminal', viewport: { columns: 120, rows: 40, isFullscreen: true }, props: { text: fence('chart', chart('已缓存')), isFirstOfReply: true } })
   const img = await ui.find({ type: 'Image' })
-  const source = img?.props.source as { file: string; format: string }
-  expect(source.format).toBe('png')
-  expect(source.file).toMatch(/^\/Users\/someone\/Library\/Caches\/lucid\/term\/[0-9a-f]{16}\.png$/)
+  const source = img?.props.source as { png?: string; file?: string }
+  expect(source.png).toBe(ONE_PIXEL_PNG)
+  expect(source.file).toBeUndefined()
+  expect(t.stats[0]).toMatch(/^\/Users\/someone\/Library\/Caches\/lucid\/term\/[0-9a-f]{16}\.png$/)
   expect(img?.props.columns).toBe(110)
   expect(String(img?.props.alt)).toContain('柱状图')
   await ui.unmount()
@@ -141,5 +146,14 @@ test('终端：图示给连线文字版，写错的块显示原文和原因，�
   expect(await ui.find({ type: 'Button' })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /推导过程/ }))?.text).toBe('▼ 推导过程')
   expect((await ui.find({ type: 'Markdown', text: /第一步/ }))?.text).toBe('第一步\n第二步')
+  await ui.unmount()
+})
+
+test('缓存里的 PNG 超过 2 MiB：不画图片，退回文字版', async ($, on) => {
+  engineDrawsText(on)
+  stubTerminal(on, ITERM, { cached: true, png: 'A'.repeat(3 * 1024 * 1024) })
+  const ui = await $.ui.mount({ ...MSG, surface: 'terminal', viewport: { columns: 120, rows: 40, isFullscreen: true }, props: { text: fence('chart', chart('太大')), isFirstOfReply: true } })
+  expect(await ui.find({ type: 'Image' })).toBeUndefined()
+  expect((await ui.find({ type: 'Markdown', text: /营收/ }))?.text).toContain('营收：Q1 10')
   await ui.unmount()
 })

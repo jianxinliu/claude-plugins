@@ -32,6 +32,21 @@ const FIGURE_LANGS = new Set(['chart', 'diagram', 'compare'])
 // 不再重试、直接用文字版，免得重绘一次就再跑一遍 qlmanage。
 const termImages = { pending: new Set<string>(), rendered: new Set<string>(), failed: new Set<string>() }
 
+// iTerm2 只认直接传入的 PNG 字节，不读文件路径（kitty、Ghostty 两种都认），所以一律读出字节再交给 Image。
+// 重绘很频繁，读过的留在内存里；最多留 30 张，最早的先丢。
+const MAX_PNG_BYTES = 2 * 1024 * 1024
+const pngCache = new Map<string, string>()
+async function pngBase64($: EngineInterface, key: string, path: string): Promise<string | undefined> {
+  const hit = pngCache.get(key)
+  if (hit !== undefined) return hit
+  const { base64 } = await $.fs.read(path, { as: 'bytes' })
+  // 类型文档：Image 的字节来源最多 2 MiB（解码后）。超过就不画，交给调用方退回文字版。
+  if ((base64.length * 3) / 4 > MAX_PNG_BYTES) return undefined
+  pngCache.set(key, base64)
+  if (pngCache.size > 30) pngCache.delete(pngCache.keys().next().value ?? '')
+  return base64
+}
+
 // 判断终端能不能显示图片要看的环境变量；只在终端里、回复含图类代码块时读。
 async function readTerminalEnv($: EngineInterface): Promise<TerminalEnv> {
   // 读不到就当没有：退回文字版，不影响绘制。
@@ -112,13 +127,18 @@ export const register: Register = on => {
           () => true,
           () => false,
         )
-        if (isReady) {
+        const png = isReady ? await pngBase64($, key, path).catch(() => undefined) : undefined
+        if (isReady && png === undefined) {
+          terminalNodes.set(i, <Markdown key={`txt${i}`} text={fig.text} />)
+          continue
+        }
+        if (png !== undefined) {
           const size = svgSize(svg)
           const cells = imageCells(size.width, size.height, e.viewport?.columns)
           terminalNodes.set(
             i,
             <Box key={`img${i}`} marginTop={1} marginBottom={1}>
-              <Image key={`img${i}`} source={{ file: path, format: 'png' }} columns={cells.columns} rows={cells.rows} alt={fig.alt} />
+              <Image key={`img${i}`} source={{ png }} columns={cells.columns} rows={cells.rows} alt={fig.alt} />
             </Box>,
           )
           continue

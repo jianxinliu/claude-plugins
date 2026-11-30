@@ -66,6 +66,7 @@ claude plugin test .
 - 桌面端对只给了 `width` 的 `Svg` 默认限高约 190 像素，宽图会被整体压小；`width` 和 `height` 要一起给。不给 `width` 时按 SVG 自身宽度显示，不会撑满版面。
 - `qlmanage -t` 总是输出正方形缩略图，而且跟随系统的暗色模式；`sips --cropOffset` 实测不生效。所以导出前去掉暗色样式，把图居中放进正方形画布，再用 `sips -c` 居中裁剪。
 - `$.env.get` 只接受字面量变量名，不能传变量。
+- 终端的 `Image`：iTerm2 只显示直接传入的 PNG / RGBA 字节，不读 `{ file }` 路径（kitty、Ghostty 都认），显示不了时只画 `alt`。引擎会校验 PNG 文件头，测试里要用真实的 PNG。
 - 只有 `Button`（和 `Markdown` 里的链接）能响应点击，`Box` 不行。桌面端的 `plain` Button 画成无边框的文字，可以把标题、提示、预览都放进去，当成整块可点的区域。
 - 桌面端的 `Button` 设了 `label` 就只画 label 文字，里面的 `Text`（颜色、加粗、划线）都不显示；要显示里面的内容就别写 `label`，引擎会用里面的文字补上。
 - `Code` 代码块自带复制图标，不用另放复制按钮。
