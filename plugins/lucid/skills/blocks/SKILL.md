@@ -107,6 +107,18 @@ Use a diagram when the answer is about structure, order or who-talks-to-whom; a 
 - `command`: one command block the person copies with one click; `lang` defaults to `bash`.
 - The person ticks steps off as they go. Use it for procedures the person runs themselves; for steps you run yourself, just report what you did.
 
+## ```sync — what the person must know about this turn
+
+````
+```sync
+决定：同步块并进 Lucid，没有另做插件
+未核实：手机端的显示效果
+```
+````
+
+- Last block of the reply. One item per line, each line starting with one of four labels: `决定` (a choice you made that the person did not ask for), `假设` (a premise you took as true without evidence), `未核实` (something you said or did but did not check), `偏离` (where you departed from the person's words, the agreed plan, or what you said before).
+- Name the concrete thing (file, parameter, sentence), never "might have missed something". Leave out empty labels; with nothing in any label, write no block. The rule for when to write it is in the resident reply rules; this section is the format.
+
 ## General
 
 - Use a block only where it makes the point faster to grasp, never to make a reply look thorough; formatting raises how trustworthy a reply feels without raising understanding (R11, R13). Most replies need none.

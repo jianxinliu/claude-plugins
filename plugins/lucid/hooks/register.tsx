@@ -9,6 +9,7 @@ import { diagramAlt, parseDiagramSpec, renderDiagramSvg } from './diagram'
 import { lightOnly, renderPng, saveImage, svgSize, withBackground } from './export'
 import type { SaveFormat, SaveHost } from './export'
 import { parseStepsSpec } from './steps'
+import { isSyncEmpty, parseSync, SYNC_KINDS, SYNC_STYLE } from './sync'
 import { cacheKey, imageCells, supportsImages, terminalFigure } from './terminal'
 import type { TerminalEnv } from './terminal'
 import type { ExpandedIds } from '../types'
@@ -346,6 +347,25 @@ export const register: Register = on => {
       )
     }
 
+    // 同步块：四栏全空时什么都不画（模型照规则不该写，写了也不占地方）。
+    const renderSync = (b: Block, i: number) => {
+      const items = parseSync(b.body)
+      if (isSyncEmpty(items)) return null
+      return (
+        <Box key={`sync${i}`} flexDirection="column" borderStyle="round" borderColor="inactive" paddingX={1} marginTop={1} marginBottom={1}>
+          <Text dimColor>⇄ 这一轮你需要知道的</Text>
+          {SYNC_KINDS.filter(k => items[k].length > 0).map(k => (
+            <Box key={`sync${i}-${k}`} flexDirection="column" marginTop={1}>
+              <Text bold color={SYNC_STYLE[k].color}>
+                {SYNC_STYLE[k].icon} {k}
+              </Text>
+              <Markdown text={items[k].map(t => `- ${t}`).join('\n')} />
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+
     // 折叠卡：整张卡片的文字区都可以点（标题、提示、预览同在一个无边框的可点元素里），不放单独的按钮。
     // 展开后只有标题行可点收起，正文留给选中、复制和点链接。
     const renderDetails = (b: Block, i: number) => {
@@ -415,6 +435,9 @@ export const register: Register = on => {
         children.push(renderSteps(seg, i))
       } else if (seg.lang === 'callout') {
         children.push(renderCallout(seg, i))
+      } else if (seg.lang === 'sync') {
+        const node = renderSync(seg, i)
+        if (node) children.push(node)
       } else {
         children.push(renderDetails(seg, i))
       }

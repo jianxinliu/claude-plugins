@@ -51,6 +51,8 @@ claude plugin validate .
 - **`ui.render` 钩子里不能写状态**：绘制中调 `update($, atom, …)` 会被拒（`state.set: denied … drawing is pure`）。绘制时要补读数据就只读、不触发重画，让下一次事件再改 atom（sync 实测）。
 - 测试里模拟 `$.session.info()`、`$.fs.*`、`$.env.get` 这类底层操作：`on('session.info', () => ({ value: … }))`，返回值包在 `value` 里；画面板的测试要把面板真正挂载一次，纯函数测试兜不住绘制错误。
 
+- **worktree 里跑 `tsc -p plugins/<名字>` 之前，先确认 `.claude-plugin/types/` 在**：这个目录由引擎加载插件时生成、不进 git，新 worktree 里没有。缺了它 `tsconfig.json` 的 `extends` 落空，`tsc` 按默认配置把每个 `.ts` 编译成同名 `.js` 写在源码旁边（2026-11-30 在 lucid 里生成了 16 个，核对都有同名源文件、未被跟踪后删掉）。从已加载的开发版或 `~/.claude/plugins/cache/` 里同版本引擎的插件复制一份过来。
+
 ## 发布前
 
 插件一旦 `--scope user` 安装，之后新开的会话都会加载它。凡是会定时调用工具、写文件、发请求的改动，先在开发 mod（dev-mods）里跑一个刷新周期，确认没有副作用（例如看 `tool-results` 目录有没有新文件），再装到全局。
