@@ -53,15 +53,16 @@ function oneLine(s: string, max: number): string {
 // 同一时刻只读一次：两次读取若同时算出同一段范围，条目会重复。
 let inflight: Promise<void> | undefined
 
-async function refresh($: EngineInterface): Promise<void> {
+// redraw：读到新内容后要不要让面板重画。绘制过程中不能写状态，在那里调用时传 false。
+async function refresh($: EngineInterface, redraw = true): Promise<void> {
   if (inflight) return inflight
-  inflight = readNew($).finally(() => {
+  inflight = readNew($, redraw).finally(() => {
     inflight = undefined
   })
   return inflight
 }
 
-async function readNew($: EngineInterface): Promise<void> {
+async function readNew($: EngineInterface, redraw: boolean): Promise<void> {
   try {
     if (reader.path === undefined) {
       const { transcriptPath } = await $.session.info()
@@ -72,7 +73,7 @@ async function readNew($: EngineInterface): Promise<void> {
     const range = reader.plan(size)
     if (!range) return
     const text = await $.fs.read(reader.path, range)
-    if (reader.ingest(text, range.length)) await update($, rev, n => n + 1)
+    if (reader.ingest(text, range.length) && redraw) await update($, rev, n => n + 1)
   } catch (err) {
     $.ui.log(`sync: 读会话记录失败：${(err as Error).message}`, { to: 'debug' })
   }
@@ -102,7 +103,7 @@ async function openPane($: EngineInterface, sinceId: SinceId): Promise<void> {
 // 从你的消息里找含关键词的最近一条。
 export function findByKeyword(humans: readonly HumanMessage[], keyword: string): HumanMessage | undefined {
   const k = keyword.trim().toLowerCase()
-  return [...humans].reverse().find(h => h.text.toLowerCase().includes(k))
+  return [...humans].reverse().find(msg => msg.text.toLowerCase().includes(k))
 }
 
 export function registerProgress(on: On): void {
@@ -155,7 +156,7 @@ export function registerProgress(on: On): void {
     const pick = async () => {
       await refresh($)
       const humans = humanMessages(reader.entries)
-      const byRow = row ? humans.find(h => h.uuid === row.requestId || h.promptId === row.requestId) : undefined
+      const byRow = row ? humans.find(msg => msg.uuid === row.requestId || msg.promptId === row.requestId) : undefined
       const bySelection = selected ? findByKeyword(humans, selected.slice(0, 200)) : undefined
       const hit = byRow ?? bySelection
       if (!hit) {
@@ -170,12 +171,14 @@ export function registerProgress(on: On): void {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
     await read($, rev)
+    // 插件刚加载、还没读过记录时（例如重新加载后面板仍开着），先读一次再画。
+    if (reader.path === undefined) await refresh($, false)
     const sinceId = await read($, since)
     const entries = reader.entries
     const humans = humanMessages(entries)
     if (humans.length === 0) return <Text dimColor>记录里还没有你发的消息。</Text>
     const last = humans[humans.length - 1] as HumanMessage
-    const start = (sinceId !== null && humans.find(h => h.uuid === sinceId)) || last
+    const start = (sinceId !== null && humans.find(msg => msg.uuid === sinceId)) || last
     const c = buildCatchup(entries, start.index, last.index)
     const turns = buildTimeline(entries, start.index)
     const failed = c.commands.filter(x => x.isError).length
@@ -195,11 +198,11 @@ export function registerProgress(on: On): void {
       </Box>
     )
 
-    const picker = humans.slice(-PICKER_SIZE).reverse().map(h => {
-      const isOn = h.index === start.index
-      const label = `${isOn ? '●' : '○'} ${hhmm(h.time)}  ${oneLine(h.text, 36) || '（空消息）'}`
+    const picker = humans.slice(-PICKER_SIZE).reverse().map(msg => {
+      const isOn = msg.index === start.index
+      const label = `${isOn ? '●' : '○'} ${hhmm(msg.time)}  ${oneLine(msg.text, 36) || '（空消息）'}`
       return (
-        <Button key={`pick-${h.index}`} plain dimColor={!isOn} onPress={() => void update($, since, () => (h === last ? null : (h.uuid ?? null)))}>
+        <Button key={`pick-${msg.index}`} plain dimColor={!isOn} onPress={() => void update($, since, () => (msg === last ? null : (msg.uuid ?? null)))}>
           {label}
         </Button>
       )
