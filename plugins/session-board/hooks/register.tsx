@@ -165,9 +165,9 @@ const collapsedAtom = atom(
 )
 // 展开了详情卡片的会话；空串表示没有
 const detailAtom = atom({ plugin: 'session-board', key: 'detail' } as const, '')
-// true：本会话连不上会话服务（终端里），面板只显示一行说明
+// true：桌面 app 里的会话服务暂时断开，已打开的面板只显示一行说明，恢复后自动切回
 const unavailableAtom = atom({ plugin: 'session-board', key: 'unavailable' } as const, false)
-const UNAVAILABLE_TEXT = '会话面板只在 Claude 桌面 app 里可用：这里连不上 app 的会话服务。'
+const UNAVAILABLE_TEXT = '暂时连不上 app 的会话服务，稍后自动重试。'
 const NOT_EDITING: Editing = { kind: 'none' }
 const editingAtom = atom({ plugin: 'session-board', key: 'editing' } as const, NOT_EDITING, {
   shape: 'editing-2',
@@ -315,8 +315,8 @@ const instanceId = `instance-${Math.random().toString(36).slice(2)}`
 const IDENTIFY_MAX_DELAY_MS = 5 * 60_000
 let identifyRetryAt = 0
 let identifyDelay = TICK_MS
-// 会话服务（ccd_session_mgmt、ccd_sidebar）由桌面 app 提供；终端里的 Claude Code 没有。
-// 连不上时不刷新、不抢租约、不自动打开面板。桌面 app 刚启动时服务可能还没连上，所以隔一会儿再查，最长 1 分钟
+// 会话服务（ccd_session_mgmt、ccd_sidebar）由桌面 app 提供；终端里的 Claude Code 没有，插件也不支持它。
+// 连不上时不注册命令、不刷新、不抢租约、不打开面板。桌面 app 刚启动时服务可能还没连上，所以隔一会儿再查，最长 1 分钟
 const NO_SERVICE_MAX_DELAY_MS = 60_000
 let hasService = true
 
@@ -380,10 +380,11 @@ async function pullStatuses($: Engine): Promise<void> {
  */
 async function tick($: Engine): Promise<void> {
   const now = await $.clock.now()
-  // 启动时没认出自己（会话服务还没就绪）就再试，否则上报不了状态、也认不出「当前」；间隔逐次加倍
-  if (selfId === '' && now >= identifyRetryAt) {
+  // 没认出自己、或连不上会话服务时就再查，间隔逐次加倍：认不出自己就上报不了状态、也认不出「当前」；
+  // 服务可能只是暂时断开（app 刚启动、服务重连），连上后要恢复
+  if ((selfId === '' || !hasService) && now >= identifyRetryAt) {
     await identifySelf($)
-    if (selfId === '') {
+    if (selfId === '' || !hasService) {
       identifyDelay = Math.min(identifyDelay * 2, hasService ? IDENTIFY_MAX_DELAY_MS : NO_SERVICE_MAX_DELAY_MS)
       identifyRetryAt = now + identifyDelay
     }
@@ -405,17 +406,17 @@ async function tick($: Engine): Promise<void> {
   }
 }
 
-/** 会话启动时：先认出自己、摆上共享快照（立即有内容），再按用户上次的选择决定是否打开面板。 */
 /** 引擎说「没有这个服务 / 工具」时的报错，例如终端里的 Claude Code。 */
 function isNoServiceError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err)
-  return /no connected MCP tool|no connected MCP server|server named "ccd_(session_mgmt|sidebar)"/i.test(message)
+  return /no connected MCP (tool|server)/i.test(message)
 }
 
 /** 认出本会话，并顺带判断有没有会话服务。 */
 async function identifySelf($: Engine): Promise<void> {
   try {
     const self = toRow(await callService($, TOOL_GET, { session_id: 'self' }), true)
+    identifyDelay = TICK_MS
     await setHasService($, true)
     if (self) selfId = self.id
   } catch (err) {
@@ -427,12 +428,24 @@ async function setHasService($: Engine, value: boolean): Promise<void> {
   if (hasService === value) return
   hasService = value
   await update($, unavailableAtom, () => !value)
+  // 启动时服务还没连上、跳过了摆快照和打开面板的，连上后补上
+  if (value && !hasStarted) await showBoard($)
 }
 
+// 是否已经摆过快照、按用户设置打开过面板
+let hasStarted = false
+
+/** 会话启动时：先认出自己，有会话服务才注册命令、摆上共享快照（立即有内容）、按用户上次的选择打开面板。 */
 async function start($: Engine): Promise<void> {
   await identifySelf($)
-  // 没有会话服务（终端里）：不摆快照、不自动打开面板；/sessions 会说明只在桌面端可用
-  if (!hasService) return
+  // 没有会话服务（终端里，或桌面 app 里服务还没连上）：什么都不做，连上后再补
+  if (hasService) await showBoard($)
+}
+
+async function showBoard($: Engine): Promise<void> {
+  hasStarted = true
+  // 只在连得上会话服务的地方（桌面 app）注册 /sessions：终端里的 Claude Code 不支持，不出现这个命令
+  await $.command.register({ name: 'sessions', description: '打开会话面板' })
   const snap = parseSnapshot(await $.store.get(SNAPSHOT_KEY))
   if (snap !== undefined) await adopt($, snap)
   await pullCollapsed($)
@@ -776,10 +789,6 @@ const TAB_LINE =
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: 'sessions',
-      description: '打开会话面板',
-    })
     void start($)
     $.clock.after(FIRST_TICK_MS, () => void tick($))
     $.clock.every(TICK_MS, () => void tick($))
@@ -788,7 +797,6 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'sessions' }, async $ => {
-    if (!hasService) await identifySelf($)
     if (!hasService) return { text: UNAVAILABLE_TEXT }
     await $.store.set(PANE_OPEN_KEY, true)
     await $.ui.open({ id: PANE, title: PANE_TITLE })
