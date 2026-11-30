@@ -37,7 +37,7 @@ claude plugin validate .
 - `$.store` 在会话之间保留（类型文档写明），适合放上次的上下文读数这类数据；`$.state` 只属于当前会话。同时运行的几个会话之间，写入能不能马上被对方读到，还没实测。
 
 - **桌面端的 `Svg` 只给 `width` 会被默认限高约 190 像素**，宽图整体被压小；`width` 和 `height` 要一起给（lucid 实测，2026-11-27）。
-- **`prompt.compose` 钩子会被内置的 `cc-plugin-sec-default` 跳过**，mod 改不了系统提示；要教模型格式，放进插件自带的技能（`skills/<名字>/SKILL.md`）。
+- **`prompt.compose`、`prompt.context` 钩子都会被内置的 `cc-plugin-sec-default` 跳过**（后者 2026-11-30 实测），mod 改不了系统提示，也往不了会话第一条消息里加上下文；要教模型格式，放进插件自带的技能（`skills/<名字>/SKILL.md`）。
 - **只有 `Button` 和 `Markdown` 里的链接能响应点击**，`Box` 不行。桌面端的 `plain` Button 画成无边框文字，可以把标题、提示、预览都放进去当整块可点区域。
 - **桌面端的 `Button` 设了 `label` 就只画 label 文字**，里面带样式的 `Text` 不显示（lucid 实测）；要显示里面的内容就别写 `label`，引擎会用里面的文字补上。`Code` 代码块自带复制图标。
   - 不写 `label` 时也只取里面的**文字**，`Text` 的颜色、字号、粗细、`dimColor` 在桌面端都不生效（session-board 实测，2026-11-28：分区标题里的橙色箭头和灰色数量都画成了默认样式）。要分层次，就把带样式的 `Text` 放在按钮外面；按钮自己能用的只有 `dimColor`（平时变淡、悬停恢复）和 `variant`。
