@@ -110,6 +110,7 @@ declare module 'claude-code' {
       collapsed: Shaped<string[]>
       editing: Shaped<Editing>
       query: string
+      unavailable: boolean
     }
   }
 }

@@ -1145,9 +1145,13 @@ test('模型名缩写', () => {
 })
 
 /** 启动一个会话：注册命令、打开面板都由测试应答，记下打开了哪些面板。 */
-async function startSession($: Parameters<TestBody>[0], on: On): Promise<string[]> {
+/** 启动会话；返回打开过的面板。注册过的命令记进 `registered`。 */
+async function startSession($: Parameters<TestBody>[0], on: On, registered: string[] = []): Promise<string[]> {
   const opened: string[] = []
-  on('command.register', () => ({ value: { command: 'sessions' } }) as never)
+  on('command.register', (_, e) => {
+    registered.push(e.name)
+    return { value: { command: e.name } } as never
+  })
   on('ui.open', (_, e) => {
     opened.push(e.id)
     return { value: { isPlaced: true } } as never
@@ -1330,6 +1334,77 @@ test('平时只取最近活动的一批合并进快照：其余沿用，已停�
   expect(await ui.find({ key: 'row:local_gone' })).toBeUndefined()
   expect(await ui.find({ key: 'row:local_older2' })).toBeDefined()
   expect(calls.some(c => c.tool === 'get_session' && c.args.session_id === 'local_older')).toBe(false)
+  await ui.unmount()
+})
+
+/** 终端里的 Claude Code：引擎找不到桌面 app 的会话服务时，$.mcp.call 的报错。 */
+const NO_SERVICE = (tool: string) =>
+  new Error(`$.mcp.call: no connected MCP tool "${tool}" on a server named "ccd_session_mgmt"`)
+
+test('终端里的 Claude Code 不支持：不注册 /sessions、不刷新、不抢租约、不打开面板', async ($, on) => {
+  const calls: Call[] = []
+  const { clock, store } = mockService(on, calls, {
+    store: { 'pane-open': true, snapshot: snapshot(NOW - 600_000) },
+    override: tool => NO_SERVICE(tool),
+  })
+  const registered: string[] = []
+  const opened = await startSession($, on, registered)
+  await clock.advance(120_000)
+
+  expect(registered).toEqual([])
+  expect(opened).toEqual([])
+  expect(calls.filter(c => c.tool !== 'get_session')).toEqual([])
+  expect(store['refresh-lease']).toBeUndefined()
+  // 重试有间隔（最长 1 分钟），不是每 5 秒一次
+  expect(calls.length).toBeLessThanOrEqual(8)
+
+  expect(store['pane-open']).toBe(true)
+})
+
+test('桌面 app 刚启动时会话服务还没连上：连上后恢复刷新', async ($, on) => {
+  const calls: Call[] = []
+  let isConnected = false
+  const { clock } = mockService(on, calls, {
+    store: { snapshot: snapshot(NOW - 600_000) },
+    override: tool => (isConnected ? undefined : NO_SERVICE(tool)),
+  })
+  const registered: string[] = []
+  const opened = await startSession($, on, registered)
+  expect(opened).toEqual([])
+  expect(registered).toEqual([])
+  await clock.advance(10_000)
+  expect(calls.some(c => c.tool === 'list_sessions')).toBe(false)
+
+  isConnected = true
+  await clock.advance(70_000)
+  expect(calls.some(c => c.tool === 'list_sessions')).toBe(true)
+  // 连上后补上启动时跳过的：注册 /sessions、按用户设置打开面板
+  expect(opened).toEqual(['session-board'])
+  expect(registered).toEqual(['sessions'])
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await texts(ui)).some(t => t.includes('暂时连不上'))).toBe(false)
+  await ui.unmount()
+})
+
+test('桌面端认出自己后服务暂时断开：面板先显示不可用，服务恢复后照常刷新', async ($, on) => {
+  const calls: Call[] = []
+  let isDown = false
+  const { clock } = mockService(on, calls, {
+    store: { snapshot: snapshot(NOW) },
+    override: tool => (isDown ? NO_SERVICE(tool) : undefined),
+  })
+  await startSession($, on)
+  await clock.advance(5_000)
+  isDown = true
+  await clock.advance(65_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await texts(ui)).toEqual(['暂时连不上 app 的会话服务，稍后自动重试。'])
+
+  isDown = false
+  const before = calls.filter(c => c.tool === 'list_sessions').length
+  await clock.advance(130_000)
+  expect(calls.filter(c => c.tool === 'list_sessions').length).toBeGreaterThan(before)
+  expect((await texts(ui)).some(t => t.includes('暂时连不上'))).toBe(false)
   await ui.unmount()
 })
 
