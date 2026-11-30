@@ -15,13 +15,9 @@
 
 ## 常驻写作规则
 
-[rules/reply-style.md](rules/reply-style.md) 是 9 行通用写作规则，并告诉模型什么时候加载 `lucid:blocks`。插件改不了系统提示，所以要在全局 `~/.claude/CLAUDE.md` 里加一行引用，每个会话都会带上（约 400 字）：
+[rules/reply-style.md](rules/reply-style.md) 是 9 行通用写作规则，并告诉模型什么时候加载 `lucid:blocks`。插件在会话启动、恢复、`/clear`、压缩后用 `SessionStart` 命令钩子（`hooks/session-start.sh`）把它交给模型，装上插件即生效，约 400 字。
 
-```markdown
-回复写法按 @~/workspace/claude-desktop-plugins/plugins/lucid/rules/reply-style.md
-```
-
-规则文件只放「每条回复都用得上」的规则；各组件的写法细节留在技能里，用到时才加载，以节省上下文。
+不用再在全局 CLAUDE.md 里引用它；如果已经引用过，删掉那一行，否则规则会出现两遍。规则文件只放「每条回复都用得上」的规则，各组件的写法细节留在技能里，用到时才加载。
 
 ## 设计依据
 
@@ -61,7 +57,7 @@ claude plugin test .
 
 ### 已踩过的坑
 
-- `prompt.compose` 钩子会被内置的安全插件 `cc-plugin-sec-default` 跳过，用户写的 mod 改不了系统提示。所以格式说明放在技能里，不放系统提示。
+- `prompt.compose`、`prompt.context` 钩子都会被内置的安全插件 `cc-plugin-sec-default` 跳过，用户写的 mod 改不了系统提示，也加不了首条消息的上下文。格式说明放在技能里；常驻规则用插件自带的 `SessionStart` 命令钩子注入（2026-11-30 在新会话里核实：记录里有 `SessionStart:startup` 钩子输出，模型读得到）。
 - 桌面端在沙箱框里画 SVG，原生 `<title>` 提示不出现；悬停提示要用 CSS `:hover` 在 SVG 里自己画。
 - 客户端只报版面的字符列数（`e.viewport.columns`），不报像素。图表宽度按一列约 8 CSS 像素估算（`PX_PER_COLUMN`）。2026-11-27 用截图里正文的字号核对过，基本准确。
 - 桌面端对只给了 `width` 的 `Svg` 默认限高约 190 像素，宽图会被整体压小；`width` 和 `height` 要一起给。不给 `width` 时按 SVG 自身宽度显示，不会撑满版面。
