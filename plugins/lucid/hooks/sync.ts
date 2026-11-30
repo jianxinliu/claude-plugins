@@ -14,7 +14,17 @@ export const SYNC_STYLE: Record<SyncKind, { icon: string; color: 'claude' | 'sug
   偏离: { icon: '↯', color: 'permission' },
 }
 
-const LINE = /^\s*[-*]?\s*(决定|假设|未核实|偏离)\s*[：:]\s*(.*)$/
+// 栏名前可以有列表符号或编号，栏名可以加粗，栏名和冒号之间可以有括号说明：
+// 「- **决定**：…」「1. 决定（本轮）：…」都认。
+const LINE = /^(?:[-*+]|\d+[.)、])?\s*(?:\*\*|__)?(决定|假设|未核实|偏离)(?:\*\*|__)?\s*(?:[（(][^）)]*[）)])?\s*(?:\*\*|__)?[：:]\s*(?:\*\*|__)?\s*(.*)$/
+// 占位：「无」「暂无。」「没有（本轮都验证过）」这类，不算一条。
+const PLACEHOLDER = /^(无|没有|暂无|—|-)\s*[。.！!]?\s*([（(].*[）)])?\s*[。.]?$/
+
+// 「偏离：**无**」开头的 ** 被栏名匹配吃掉了，剩下结尾落单的 **，去掉它。
+function dropDanglingBold(text: string): string {
+  const marks = text.match(/\*\*/g)?.length ?? 0
+  return marks % 2 === 1 ? text.replace(/\*\*\s*$/, '').trim() : text
+}
 
 export function parseSync(body: string): SyncItems {
   const items: SyncItems = { 决定: [], 假设: [], 未核实: [], 偏离: [] }
@@ -25,9 +35,9 @@ export function parseSync(body: string): SyncItems {
     const m = LINE.exec(line)
     if (m) {
       const kind = m[1] as SyncKind
-      const text = (m[2] ?? '').trim()
+      const text = dropDanglingBold((m[2] ?? '').trim())
       // 「无」「没有」这类占位不算一条：模型有时会把空栏也写出来。
-      if (text === '' || /^(无|没有|暂无|—|-)$/.test(text)) {
+      if (text === '' || PLACEHOLDER.test(text)) {
         last = undefined
         continue
       }
@@ -42,4 +52,12 @@ export function parseSync(body: string): SyncItems {
 
 export function isSyncEmpty(items: SyncItems): boolean {
   return SYNC_KINDS.every(k => items[k].length === 0)
+}
+
+// 块里有文字、却一条栏名都没认出来：多半是模型换了写法。这时不能当空块吞掉，要把原文显示出来。
+export function hasUnparsedText(body: string): boolean {
+  return body.split('\n').some(raw => {
+    const line = raw.trim()
+    return line !== '' && !LINE.test(line)
+  })
 }
