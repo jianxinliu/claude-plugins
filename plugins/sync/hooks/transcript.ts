@@ -94,7 +94,10 @@ export type HumanMessage = { index: number; uuid?: string; promptId?: string; ti
 
 export function contentText(en: Entry): string {
   const c = en.message?.content
-  const raw = typeof c === 'string' ? c : (c ?? []).flatMap(b => (b.type === 'text' && b.text ? [b.text] : [])).join('\n')
+  const raw =
+    typeof c === 'string'
+      ? c
+      : (c ?? []).flatMap(b => (b.type === 'text' && b.text ? [b.text] : b.type === 'image' ? ['[图片]'] : [])).join(' ')
   return displayText(raw)
 }
 
@@ -110,9 +113,15 @@ export function displayText(text: string): string {
   return text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ').replace(/<\/?[a-z][\w-]*>/g, ' ').replace(/\s+/g, ' ').trim()
 }
 
+// 斜杠命令（如 /catchup）不让模型干活，不算一条「消息」。
+export function isCommand(en: Entry): boolean {
+  const c = en.message?.content
+  return typeof c === 'string' && c.includes('<command-name>')
+}
+
 export function humanMessages(entries: readonly Entry[]): HumanMessage[] {
   return entries.flatMap((en, index) =>
-    en.type === 'user' && en.origin?.kind === 'human'
+    en.type === 'user' && en.origin?.kind === 'human' && !isCommand(en)
       ? [{ index, uuid: en.uuid, promptId: en.promptId, time: en.timestamp ?? '', text: contentText(en) }]
       : [],
   )

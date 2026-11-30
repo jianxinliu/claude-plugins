@@ -96,3 +96,11 @@ test('公共目录：两个以上文件才提', () => {
   expect(commonDir(['/h/x/a.ts'])).toBeUndefined()
   expect(commonDir(['/a/1.ts', '/b/2.ts'])).toBeUndefined()
 })
+
+test('只有图片的消息显示为 [图片]，斜杠命令不算消息', () => {
+  const es = parseLines([
+    JSON.stringify({ type: 'user', uuid: 'c1', origin: { kind: 'human' }, message: { content: '<command-name>/catchup</command-name>' } }),
+    JSON.stringify({ type: 'user', uuid: 'i1', origin: { kind: 'human' }, message: { content: [{ type: 'image' }, { type: 'text', text: '太多啦' }] } }),
+  ])
+  expect(humanMessages(es).map(m => m.text)).toEqual(['[图片] 太多啦'])
+})

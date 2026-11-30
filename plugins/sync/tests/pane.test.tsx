@@ -22,13 +22,15 @@ test('面板用记录画出消息选择、统计标签和时间线；点选切�
     return undefined as never
   })
   const ui = await $.ui.mount({ plugin: 'sync', surface: 'desktop', component: 'Pane', requestId: 'sync-progress', props: { title: '进展', isFocused: false } as never })
-  const picks = await ui.findAll({ type: 'Button' })
   expect(logs).toEqual([])
-  // 时刻按本机时区显示，只比对格式和顺序。
-  expect(picks.map(b => b.text?.replace(/\d\d:\d\d/, 'hh:mm'))).toEqual(['● hh:mm  按方案开始', '○ hh:mm  第一件事'])
+  const texts = async () => (await ui.findAll({ type: 'Button' })).map(b => (b.text ?? '').replace(/\d\d:\d\d/g, 'hh:mm'))
+  // 默认：起点一行（消息列表收起），最近一轮展开。
+  expect(await texts()).toEqual(['▸ 你最近一条「按方案开始」之后 · hh:mm　换一条', '▾ 你 hh:mm　按方案开始 · ✗1'])
   expect((await ui.find({ type: 'Text', text: /条命令/ }))?.text).toBe('▶ 1 条命令 · 1 失败')
-  expect(await ui.find({ type: 'Text', text: /跑检查/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /跑检查/ }))?.text).toContain('运行 · 跑检查')
+  await ui.press({ key: 'picker' })
+  expect((await texts()).slice(1, 3)).toEqual(['● hh:mm  按方案开始', '○ hh:mm  第一件事'])
   await ui.press({ key: 'pick-0' })
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text?.slice(0, 1))).toEqual(['○', '●'])
+  expect((await texts())[0]).toBe('▸ 你「第一件事」之后 · hh:mm　换一条')
   await ui.unmount()
 })

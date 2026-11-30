@@ -1,7 +1,7 @@
 // 过程面板的数据：把会话记录里每一轮的工具调用，按动作类别归成一段段「阶段」。
 // 只用记录里真实发生的调用和模型当时写下的说明，不另外让模型总结。
 
-import { contentText } from './transcript'
+import { contentText, isCommand } from './transcript'
 import type { Entry } from './transcript'
 
 export type PhaseKind = '查看' | '修改' | '运行' | '派出' | '提问' | '其他'
@@ -13,7 +13,8 @@ export type Phase = {
   end: string
 }
 export type Step = { note: string } | { phase: Phase }
-export type Turn = { trigger: string; from: 'human' | 'midturn' | 'other'; start: string; steps: Step[] }
+// conclusion：这一轮最后一段回复的第一句，通常就是结论。
+export type Turn = { trigger: string; from: 'human' | 'midturn' | 'other'; start: string; steps: Step[]; conclusion?: string }
 
 // 这些是记账类调用（任务清单、收尾、加载工具定义），不代表在推进任务本身，不画。
 const IGNORED = [/^mcp__ccd_turn__/, /^ToolSearch$/, /^mcp__ccd_session__mark_chapter$/]
@@ -55,15 +56,22 @@ function label(name: string, input: Record<string, unknown>): string {
   }
 }
 
+// 压成一行纯文字：去掉代码块、注释和 markdown 记号。
 function flat(s: string, max: number): string {
-  const t = s.replace(/```[\s\S]*?```/g, ' ').replace(/<!--.*?-->/gs, '').replace(/\s+/g, ' ').trim()
+  const t = s
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/<!--.*?-->/gs, '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/^\s*(#+|>|[-*]|\d+\.)\s+/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim()
   return t.length > max ? `${t.slice(0, max)}…` : t
 }
 
 const ORIGIN_LABEL: Record<string, string> = { 'task-notification': '后台任务' }
 
 function triggerOf(en: Entry): { text: string; from: Turn['from'] } | undefined {
-  if (en.type !== 'user' || en.isMeta) return undefined
+  if (en.type !== 'user' || en.isMeta || isCommand(en)) return undefined
   const text = contentText(en)
   if (text === '') return undefined
   if (en.origin?.kind === 'human') return { text, from: en.isMidTurn ? 'midturn' : 'human' }
@@ -99,6 +107,8 @@ export function buildTimeline(entries: readonly Entry[], startIdx: number): Turn
     for (const b of content) {
       if (b.type === 'text' && b.text?.trim()) {
         turn.steps.push({ note: flat(b.text, 80) })
+        const firstLine = b.text.replace(/```[\s\S]*?```/g, '').split('\n').find(l => l.trim() !== '') ?? ''
+        turn.conclusion = flat(firstLine.split(/(?<=[。！？!?])/)[0] ?? '', 60)
       } else if (b.type === 'tool_use' && b.name && !IGNORED.some(r => r.test(b.name ?? ''))) {
         const kind = kindOf(b.name)
         const item = label(b.name, b.input ?? {})
@@ -121,7 +131,7 @@ export function buildTimeline(entries: readonly Entry[], startIdx: number): Turn
   return turns
 }
 
-// 阶段的一行摘要：「修改 3 次：register.tsx ×2、parse.ts」。
+// 阶段的一行摘要：「修改 3 次：register.tsx ×2、parse.ts」。面板里用更短的 phaseBrief。
 export function phaseLine(p: Phase): string {
   const counts = new Map<string, number>()
   for (const it of p.items) counts.set(it, (counts.get(it) ?? 0) + 1)
@@ -130,4 +140,12 @@ export function phaseLine(p: Phase): string {
   const more = uniq.length > 3 ? `等 ${uniq.length} 项：` : ''
   const verb = p.kind === '其他' ? '调用' : p.kind
   return p.items.length === 1 ? `${verb}：${shown}` : `${verb} ${p.items.length} 次：${more}${shown}`
+}
+
+// 阶段的极简写法：「修改 3 次 · parse.ts」，只带最后一项，免得一行折成好几行。
+export function phaseBrief(p: Phase, max = 28): string {
+  const lastItem = p.items[p.items.length - 1] ?? ''
+  const item = lastItem.length > max ? `${lastItem.slice(0, max)}…` : lastItem
+  const verb = p.kind === '其他' ? '调用' : p.kind
+  return p.items.length === 1 ? `${verb} · ${item}` : `${verb} ${p.items.length} 次 · ${item}`
 }
