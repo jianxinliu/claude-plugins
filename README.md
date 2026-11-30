@@ -1,6 +1,6 @@
 # claude-desktop-plugins
 
-自用的 Claude 桌面端插件集合。本仓库根目录是一个本地 marketplace，每个插件放在 `plugins/<名字>/`。
+自用的 Claude 桌面端插件集合。仓库根目录就是一个 marketplace，每个插件放在 `plugins/<名字>/`。
 
 | 插件 | 说明 |
 | --- | --- |
@@ -11,13 +11,15 @@
 ## 安装
 
 ```bash
-claude plugin marketplace add ~/workspace/claude-desktop-plugins
+claude plugin marketplace add jianxinliu/claude-plugins
 claude plugin install session-board@claude-desktop-plugins --scope user
 claude plugin install lucid@claude-desktop-plugins --scope user
 claude plugin install cc-im-bridge@claude-desktop-plugins --scope user
 ```
 
-cc-im-bridge 从它的 GitHub 公开仓库拉取，改了那边的代码要先推送，这里 `claude plugin update` 才拿得到。
+cc-im-bridge 从它自己的公开仓库拉取（`mod/cc-im-bridge` 子目录），改了那边的代码要先推送，这里 `claude plugin update` 才拿得到。
+
+改自己的插件时，第一行换成本地路径 `claude plugin marketplace add ~/workspace/claude-desktop-plugins`，装的就是工作副本。
 
 ## 发布新版本
 
