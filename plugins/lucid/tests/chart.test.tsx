@@ -101,13 +101,14 @@ for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
   })
 }
 
-test('终端：chart 显示原代码块，callout 照样画框', async ($, on) => {
+test('终端：chart 显示文字版而不是原始 JSON，callout 照样画框', async ($, on) => {
   engineDrawsText(on)
   const chart = fence('chart', LINE)
   const text = `${fence('callout', '先看这里', 'key')}\n${chart}`
   const ui = await $.ui.mount({ ...MSG, surface: 'terminal', props: { text, isFirstOfReply: true } })
   expect(await ui.find({ type: 'Svg' })).toBeUndefined()
-  expect((await ui.find({ type: 'Markdown', text: /```chart/ }))?.text).toBe(chart)
+  expect(await ui.find({ type: 'Markdown', text: /```chart/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Markdown', text: /iOS/ }))?.text).toContain('- iOS：W1 120 · W2 135 · W3 150')
   expect((await ui.find({ type: 'Text', text: /重点/ }))?.text).toBe('★ 重点')
   await ui.unmount()
 })

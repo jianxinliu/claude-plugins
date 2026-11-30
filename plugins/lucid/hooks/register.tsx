@@ -1,14 +1,16 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 import { splitBlocks } from './blocks'
 import type { Segment } from './blocks'
 import { CALLOUTS, parseCalloutInfo } from './callout'
 import { chartAlt, DEFAULT_WIDTH, parseChartSpec, renderChartSvg } from './chart'
-import { compareAlt, compareMarkdown, parseCompareSpec, renderCompareSvg } from './compare'
+import { compareAlt, parseCompareSpec, renderCompareSvg } from './compare'
 import { diagramAlt, parseDiagramSpec, renderDiagramSvg } from './diagram'
-import { saveImage, svgSize } from './export'
+import { lightOnly, renderPng, saveImage, svgSize, withBackground } from './export'
 import type { SaveFormat, SaveHost } from './export'
 import { parseStepsSpec } from './steps'
+import { cacheKey, imageCells, supportsImages, terminalFigure } from './terminal'
+import type { TerminalEnv } from './terminal'
 import type { ExpandedIds } from '../types'
 
 // 各代码块的写法在 skills/blocks/SKILL.md：模型要用时加载它，这里只负责画。
@@ -23,6 +25,24 @@ const expanded = atom({ plugin: 'lucid', key: 'expanded' } as const, [] as Expan
 })
 
 type Block = Extract<Segment, { kind: 'block' }>
+
+const FIGURE_LANGS = new Set(['chart', 'diagram', 'compare'])
+
+// 终端图片的生成状态，只属于本进程：生成中的不重复生成；失败过的、或生成过却仍找不到文件的，
+// 不再重试、直接用文字版，免得重绘一次就再跑一遍 qlmanage。
+const termImages = { pending: new Set<string>(), rendered: new Set<string>(), failed: new Set<string>() }
+
+// 判断终端能不能显示图片要看的环境变量；只在终端里、回复含图类代码块时读。
+async function readTerminalEnv($: EngineInterface): Promise<TerminalEnv> {
+  // 读不到就当没有：退回文字版，不影响绘制。
+  const read = (value: Promise<string | undefined>) => value.catch(() => undefined)
+  return {
+    termProgram: await read($.env.get('TERM_PROGRAM')),
+    termProgramVersion: await read($.env.get('TERM_PROGRAM_VERSION')),
+    term: await read($.env.get('TERM')),
+    kittyWindowId: await read($.env.get('KITTY_WINDOW_ID')),
+  }
+}
 
 export const register: Register = on => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
@@ -58,17 +78,79 @@ export const register: Register = on => {
 
     type Figure = { svg: string; alt: string; title?: string; width: number } | { error: string }
 
+    // 终端画不了 SVG：能显示图片的终端画 PNG，其余给文字版（见 terminal.ts）。
+    // 要查缓存文件，是异步的，所以在逐块绘制之前先算好。
+    const terminalNodes = new Map<number, ReturnType<typeof Markdown>>()
+    if (e.surface === 'terminal') {
+      const { Image } = $.ui.resolve(e)
+      const hasFigure = segments.some(sg => sg.kind === 'block' && FIGURE_LANGS.has(sg.lang))
+      const env = hasFigure ? await readTerminalEnv($) : {}
+      const canImage = supportsImages({ ...env, isFullscreen: e.viewport?.isFullscreen })
+      const home = canImage ? await $.env.get('HOME') : undefined
+      for (const [i, seg] of segments.entries()) {
+        if (seg.kind !== 'block' || !FIGURE_LANGS.has(seg.lang)) continue
+        const fig = terminalFigure(seg.lang, seg.body)
+        if ('error' in fig) {
+          terminalNodes.set(
+            i,
+            <Box key={`err${i}`} flexDirection="column">
+              <Markdown text={seg.raw} />
+              <Text dimColor>未渲染：{fig.error}</Text>
+            </Box>,
+          )
+          continue
+        }
+        if (!canImage || home === undefined) {
+          terminalNodes.set(i, <Markdown key={`txt${i}`} text={fig.text} />)
+          continue
+        }
+        const svg = withBackground(lightOnly(fig.svg))
+        const key = cacheKey(svg)
+        const dir = `${home}/Library/Caches/lucid/term`
+        const path = `${dir}/${key}.png`
+        const isReady = await $.fs.stat(path).then(
+          () => true,
+          () => false,
+        )
+        if (isReady) {
+          const size = svgSize(svg)
+          const cells = imageCells(size.width, size.height, e.viewport?.columns)
+          terminalNodes.set(
+            i,
+            <Box key={`img${i}`} marginTop={1} marginBottom={1}>
+              <Image key={`img${i}`} source={{ file: path, format: 'png' }} columns={cells.columns} rows={cells.rows} alt={fig.alt} />
+            </Box>,
+          )
+          continue
+        }
+        if (termImages.rendered.has(key)) termImages.failed.add(key)
+        const isFailed = termImages.failed.has(key)
+        if (!isFailed && !termImages.pending.has(key)) {
+          termImages.pending.add(key)
+          void renderPng(host, svg, dir, key, path)
+            .then(() => {
+              termImages.rendered.add(key)
+              $.ui.invalidate('ui.render')
+            })
+            .catch((err: unknown) => {
+              termImages.failed.add(key)
+              $.ui.log(`lucid: 终端图片生成失败，改用文字版：${(err as Error).message}`, { to: 'debug' })
+            })
+            .finally(() => termImages.pending.delete(key))
+        }
+        terminalNodes.set(
+          i,
+          <Box key={`txt${i}`} flexDirection="column">
+            <Markdown text={fig.text} />
+            {!isFailed && <Text dimColor>图片生成中…</Text>}
+          </Box>,
+        )
+      }
+    }
+
     // 把图（图表或图示）画进回复：外框按版面宽度占 80%（放大后占满），悬停时右上角出现工具栏。
-    // terminalText：终端画不了 SVG 时的文字版；不给就显示原始 JSON。
-    const renderFigure = (
-      b: Block,
-      i: number,
-      kindLabel: string,
-      build: (isZoomed: boolean) => Figure,
-      terminalText?: () => string | undefined,
-    ) => {
-      // 终端画不了 SVG，照原样显示 JSON 代码块。
-      if (e.surface === 'terminal') return <Markdown key={`raw${i}`} text={terminalText?.() ?? b.raw} />
+    const renderFigure = (b: Block, i: number, kindLabel: string, build: (isZoomed: boolean) => Figure) => {
+      if (e.surface === 'terminal') return terminalNodes.get(i) ?? <Markdown key={`raw${i}`} text={b.raw} />
       const { Svg } = $.ui.resolve(e)
       const zoomId = `${e.requestId}:${i}:zoom`
       const isZoomed = open.has(zoomId)
@@ -140,21 +222,12 @@ export const register: Register = on => {
     }
 
     const renderCompare = (b: Block, i: number) =>
-      renderFigure(
-        b,
-        i,
-        '对比表',
-        isZoomed => {
-          const parsed = parseCompareSpec(b.body)
-          if (!parsed.ok) return { error: parsed.error }
-          const svg = renderCompareSvg(parsed.spec)
-          return { svg, alt: compareAlt(parsed.spec), title: parsed.spec.title, width: naturalWidth(svg, isZoomed) }
-        },
-        () => {
-          const parsed = parseCompareSpec(b.body)
-          return parsed.ok ? compareMarkdown(parsed.spec) : undefined
-        },
-      )
+      renderFigure(b, i, '对比表', isZoomed => {
+        const parsed = parseCompareSpec(b.body)
+        if (!parsed.ok) return { error: parsed.error }
+        const svg = renderCompareSvg(parsed.spec)
+        return { svg, alt: compareAlt(parsed.spec), title: parsed.spec.title, width: naturalWidth(svg, isZoomed) }
+      })
 
     // 步骤清单：放进带边框的卡片和正文分开；每步前面是复选框，一看就知道能点；命令用代码块自带的复制。
     const renderSteps = (b: Block, i: number) => {
@@ -256,6 +329,17 @@ export const register: Register = on => {
     // 折叠卡：整张卡片的文字区都可以点（标题、提示、预览同在一个无边框的可点元素里），不放单独的按钮。
     // 展开后只有标题行可点收起，正文留给选中、复制和点链接。
     const renderDetails = (b: Block, i: number) => {
+      // 终端里不一定能用鼠标点，折叠了可能就看不到内容：直接展开，标题照常显示。
+      if (e.surface === 'terminal') {
+        return (
+          <Box key={`details${i}`} flexDirection="column" borderStyle="round" borderColor="suggestion" paddingX={1} marginTop={1} marginBottom={1}>
+            <Text bold color="suggestion">
+              ▼ {b.info || '详情'}
+            </Text>
+            {b.body.trim() !== '' && <Markdown text={b.body.trim()} />}
+          </Box>
+        )
+      }
       const id = `${e.requestId}:${i}`
       const isOpen = open.has(id)
       const label = b.info || '详情'

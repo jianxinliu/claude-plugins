@@ -71,6 +71,17 @@ async function mustRun(host: SaveHost, argv: readonly string[]): Promise<void> {
   }
 }
 
+// 把 SVG 画成 PNG 写到 target；中间文件放在 work 目录，名字以 base 开头。
+// svg 要已经是最终样式（导出用浅色、带底色）。
+export async function renderPng(host: SaveHost, svg: string, work: string, base: string, target: string): Promise<void> {
+  const { square, width, height, side } = toSquareSvg(svg)
+  const squarePath = `${work}/${base}.svg`
+  await host.fs.write(squarePath, square)
+  const scale = pngScale(side)
+  await mustRun(host, ['qlmanage', '-t', '-s', String(side * scale), '-o', work, squarePath])
+  await mustRun(host, ['sips', '-c', String(Math.round(height * scale)), String(Math.round(width * scale)), `${squarePath}.png`, '--out', target])
+}
+
 // 返回保存后的绝对路径；任何一步失败都带上是哪一步、哪个文件抛出去，由调用方提示给人。
 export async function saveImage(
   host: SaveHost,
@@ -88,20 +99,6 @@ export async function saveImage(
     await host.fs.write(target, svg)
     return target
   }
-  const { square, width, height, side } = toSquareSvg(svg)
-  const work = `${home}/Library/Caches/lucid`
-  const squarePath = `${work}/${base}.svg`
-  await host.fs.write(squarePath, square)
-  const scale = pngScale(side)
-  await mustRun(host, ['qlmanage', '-t', '-s', String(side * scale), '-o', work, squarePath])
-  await mustRun(host, [
-    'sips',
-    '-c',
-    String(Math.round(height * scale)),
-    String(Math.round(width * scale)),
-    `${squarePath}.png`,
-    '--out',
-    target,
-  ])
+  await renderPng(host, svg, `${home}/Library/Caches/lucid`, base, target)
   return target
 }

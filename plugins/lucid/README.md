@@ -45,7 +45,10 @@
 
 ## 各端差异
 
-- 终端没有 SVG：高亮框、折叠卡、步骤清单照常画；对比表退成 markdown 表格；图表和图示显示原始 JSON。
+- 终端版 Claude Code：
+  - 高亮框、步骤清单照常画；折叠卡直接展开（终端里不一定能用鼠标点）。
+  - 图表、图示、对比表：能显示图片的终端（iTerm2 3.5 及以上、kitty、Ghostty）且开着全屏渲染（`/tui fullscreen`）时画成图片，第一次显示时生成 PNG、约 1 秒，缓存在 `~/Library/Caches/lucid/term/`；其余终端（macOS 自带终端、Warp 等）给文字版：图表写数据摘要，图示写连线和调用顺序，对比表是 markdown 表格。
+  - 判断依据是环境变量 `TERM_PROGRAM`、`TERM_PROGRAM_VERSION`、`TERM`、`KITTY_WINDOW_ID` 和 `e.viewport.isFullscreen`。
 - 没有闭合的代码块（输出到一半）先按普通代码显示，写完后才变成组件。
 
 ## 开发

@@ -53,7 +53,7 @@ Info string is the visible header; the body is folded until clicked. Put derivat
 - `annotations`: up to 6 `{"x", "text", "series"?}` — mark the event that explains the shape (a release, an outage). With `series`, the point is circled. Keep `text` under ~12 Chinese characters.
 - One y-axis: never mix units in one chart; draw two charts.
 - Valid JSON only: no comments, no trailing commas, no units inside numbers.
-- The sentence next to the chart says what to look at; do not read every number aloud (R7, R8). Keep the key figures in prose too — a terminal shows the JSON.
+- The sentence next to the chart says what to look at; do not read every number aloud (R7, R8). Keep the key figures in prose too — terminals without image support show a text summary instead of the chart.
 - Skip the chart for 1–3 values or for decoration (R6).
 - People can enlarge a chart or diagram in place and save it as PNG or SVG from its hover toolbar, so make the title stand on its own.
 
