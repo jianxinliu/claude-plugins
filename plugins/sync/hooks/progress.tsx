@@ -1,32 +1,22 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
-import { buildCatchup } from './catchup'
-import { SYNC_KINDS } from './parse'
+import { buildCatchup, firstSentence } from './catchup'
+import type { Catchup } from './catchup'
 import { SYNC_STYLE } from './style'
-import { buildTimeline, phaseBrief } from './timeline'
-import type { PhaseKind } from './timeline'
 import { humanMessages, TranscriptReader } from './transcript'
 import type { HumanMessage } from './transcript'
-import type { SinceId, ToggledKeys } from '../types'
+import type { ToggledKeys } from '../types'
 
-// 「进展」面板：选你的一条消息，看它之后发生了什么——统计、在等你回答的问题、同步块汇总、过程时间线。
-// 选最近一条时，看到的就是当前这一轮的实时进展。
+// 「进展」面板：一眼只看一件事——在等你回答什么、我正在做什么、或这一轮的结论；
+// 下面是要留意的标记（失败、未核实、偏离），再往下是更早的轮次，一轮一行，点开看细节。
 
 const PANE = 'sync-progress'
-const since = atom({ plugin: 'sync', key: 'since' } as const, null as SinceId, { shape: 'since-1' })
 // 记录文件读到新内容、或回合开始/结束时加一，让面板重画。
 const rev = atom({ plugin: 'sync', key: 'rev' } as const, 0, { shape: 'rev-1' })
+// 展开着的区块：最新一轮的细节、更早的某一轮。
 const toggled = atom({ plugin: 'sync', key: 'toggled' } as const, [] as ToggledKeys, { shape: 'toggled-1' })
 
-const PICKER_SIZE = 5
-const PHASE_STYLE: Record<PhaseKind, { icon: string; color: 'suggestion' | 'claude' | 'success' | 'permission' | 'warning' | 'inactive' }> = {
-  查看: { icon: '◎', color: 'suggestion' },
-  修改: { icon: '✎', color: 'claude' },
-  运行: { icon: '▶', color: 'success' },
-  派出: { icon: '⇢', color: 'permission' },
-  提问: { icon: '?', color: 'warning' },
-  其他: { icon: '·', color: 'inactive' },
-}
+const HISTORY_SIZE = 6
 
 // 模块变量只属于本会话的这一份实例；重新加载后从头再读一次。
 const reader = new TranscriptReader()
@@ -40,15 +30,13 @@ function hhmm(iso: string): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
-function minutes(from: string, to: string): string {
-  const ms = new Date(to).getTime() - new Date(from).getTime()
-  if (!Number.isFinite(ms) || ms < 60_000) return ''
-  return ms < 3_600_000 ? `${Math.round(ms / 60_000)} 分钟` : `${(ms / 3_600_000).toFixed(1)} 小时`
-}
-
 function oneLine(s: string, max: number): string {
   const t = s.replace(/<!--.*?-->/gs, '').replace(/^>.*$/gm, '').replace(/\*\*|`/g, '').replace(/\s+/g, ' ').trim()
   return t.length > max ? `${t.slice(0, max)}…` : t
+}
+
+function turnKey(msg: HumanMessage): string {
+  return `turn:${msg.uuid ?? msg.index}`
 }
 
 // 同一时刻只读一次：两次读取若同时算出同一段范围，条目会重复。
@@ -95,9 +83,12 @@ function scheduleRefresh($: EngineInterface): void {
   }
 }
 
-async function openPane($: EngineInterface, sinceId: SinceId): Promise<void> {
-  await update($, since, () => sinceId)
-  await refresh($)
+// 打开面板；给了 msg 就把那一轮展开。
+async function openPane($: EngineInterface, msg: HumanMessage | undefined): Promise<void> {
+  if (msg) {
+    const key = turnKey(msg)
+    await update($, toggled, list => (list.includes(key) ? list : [...list, key].slice(-50)))
+  }
   await $.ui.open({ id: PANE, title: '进展' })
 }
 
@@ -107,11 +98,20 @@ export function findByKeyword(humans: readonly HumanMessage[], keyword: string):
   return [...humans].reverse().find(msg => msg.text.toLowerCase().includes(k))
 }
 
+// 一轮里要留意的东西：失败的命令、未核实、偏离（同一条只算一次）。
+function flags(c: Catchup): { failed: string[]; unverified: string[]; deviated: string[] } {
+  return {
+    failed: c.commands.filter(x => x.isError).map(x => x.label),
+    unverified: [...new Set(c.sync.未核实)],
+    deviated: [...new Set(c.sync.偏离)],
+  }
+}
+
 export function registerProgress(on: On): void {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'catchup',
-      description: '打开「进展」面板：你的某条消息之后发生了什么（/catchup 关键词 从含它的消息算起）',
+      description: '打开「进展」面板（/catchup 关键词：展开含它的那一轮）',
     })
     void refresh($)
     return next(e)
@@ -119,14 +119,10 @@ export function registerProgress(on: On): void {
 
   on('command.run', { command: 'catchup' }, async ($, e) => {
     const keyword = e.args.trim()
-    if (keyword === '') {
-      await openPane($, null)
-      return {}
-    }
     await refresh($)
-    const hit = findByKeyword(humanMessages(reader.entries), keyword)
-    await openPane($, hit?.uuid ?? null)
-    return hit ? {} : { text: `没找到含「${keyword}」的消息，面板显示的是你最近一条之后的进展。`, isTextDisplayOnly: true }
+    const hit = keyword === '' ? undefined : findByKeyword(humanMessages(reader.entries), keyword)
+    await openPane($, hit)
+    return keyword !== '' && !hit ? { text: `没找到含「${keyword}」的消息。`, isTextDisplayOnly: true } : {}
   })
 
   on('turn.start', async ($, e, next) => {
@@ -148,7 +144,7 @@ export function registerProgress(on: On): void {
     return result
   })
 
-  // 右键你的一条消息：从这条之后回看。
+  // 右键你的一条消息：在面板里展开那一轮。
   on('ui.render', { component: 'ContextMenu' }, async ($, e, next) => {
     const row = e.props.row
     const selected = e.props.selection?.text
@@ -164,9 +160,9 @@ export function registerProgress(on: On): void {
         $.ui.toast(`没在记录里找到这条消息（行 id：${row?.requestId ?? '无'}）`)
         return
       }
-      await openPane($, hit.uuid ?? null)
+      await openPane($, hit)
     }
-    return <Button key="sync-catchup" onPress={() => void pick()}>从这条之后回看</Button>
+    return <Button key="sync-catchup" onPress={() => void pick()}>在进展面板里看这一轮</Button>
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -174,128 +170,107 @@ export function registerProgress(on: On): void {
     await read($, rev)
     // 插件刚加载、还没读过记录时（例如重新加载后面板仍开着），先读一次再画。
     if (reader.path === undefined) await refresh($, false)
-    const sinceId = await read($, since)
-    const flipped = new Set(await read($, toggled))
+    const open = new Set(await read($, toggled))
+    const flip = (key: string) =>
+      void update($, toggled, list => (list.includes(key) ? list.filter(k => k !== key) : [...list, key].slice(-50)))
     const entries = reader.entries
     const humans = humanMessages(entries)
     if (humans.length === 0) return <Text dimColor>记录里还没有你发的消息。</Text>
     const last = humans[humans.length - 1] as HumanMessage
-    const start = (sinceId !== null && humans.find(msg => msg.uuid === sinceId)) || last
-    const c = buildCatchup(entries, start.index, last.index)
-    const turns = buildTimeline(entries, start.index)
-    const failed = c.commands.filter(x => x.isError).length
-    const flip = (key: string) => void update($, toggled, list => (list.includes(key) ? list.filter(k => k !== key) : [...list, key].slice(-50)))
-    // 默认：消息列表、同步块收起；最近一轮展开，更早的收起。被点过的反过来。
-    const isOpen = (key: string, byDefault: boolean) => (flipped.has(key) ? !byDefault : byDefault)
+    const turnOf = (msg: HumanMessage, i: number) =>
+      buildCatchup(entries, msg.index, last.index, humans[i + 1]?.index ?? entries.length)
+    const now = turnOf(last, humans.length - 1)
+    const nowFlags = flags(now)
 
-    const chip = (key: string, text: string, color: string) => (
-      <Box key={key} borderStyle="round" borderColor={color as 'inactive'} paddingX={1} marginRight={1}>
-        <Text color={color as 'inactive'}>{text}</Text>
-      </Box>
-    )
+    // 方框里只放一件事：等你回答 > 正在做 > 这一轮的结论。
+    const latestLine = now.lastText ? firstSentence(now.lastText, 60) : ''
+    const focus =
+      now.questions.length > 0
+        ? { title: '? 等你回答', color: 'warning', body: now.questions[now.questions.length - 1] ?? '' }
+        : isWorking
+          ? { title: '● 进行中', color: 'suggestion', body: latestLine || '刚开始' }
+          : { title: '✓ 完成', color: 'success', body: latestLine || '这一轮没有文字回复' }
 
-    const pickerOpen = isOpen('picker', false)
-    const startLabel = `${start === last ? '你最近一条' : '你'}「${oneLine(start.text, 18)}」之后 · ${hhmm(start.time)}`
-    const picker = pickerOpen
-      ? humans.slice(-PICKER_SIZE).reverse().map(msg => (
-          <Button
-            key={`pick-${msg.index}`}
-            plain
-            dimColor={msg.index !== start.index}
-            onPress={() => {
-              void update($, since, () => (msg === last ? null : (msg.uuid ?? null)))
-              flip('picker')
-            }}
-          >
-            {`${msg.index === start.index ? '●' : '○'} ${hhmm(msg.time)}  ${oneLine(msg.text, 30) || '（空消息）'}`}
-          </Button>
-        ))
-      : []
+    const details = (c: Catchup, key: string) => {
+      const f = flags(c)
+      const lines = [
+        ...f.failed.map(t => ({ color: 'error', text: `✗ 失败：${t}` })),
+        ...f.unverified.map(t => ({ color: SYNC_STYLE.未核实.color, text: `${SYNC_STYLE.未核实.icon} 未核实：${t}` })),
+        ...f.deviated.map(t => ({ color: SYNC_STYLE.偏离.color, text: `${SYNC_STYLE.偏离.icon} 偏离：${t}` })),
+        ...c.commits.map(t => ({ color: 'inactive', text: `⬆ ${t}` })),
+      ]
+      return lines.map((l, i) => (
+        <Text key={`${key}-${i}`} color={l.color as 'inactive'}>
+          {`  ${l.text}`}
+        </Text>
+      ))
+    }
 
-    const chips = [
-      c.files.length > 0 && chip('files', `✎ ${c.files.length} 个文件`, 'claude'),
-      c.commands.length > 0 && chip('cmds', `▶ ${c.commands.length} 条命令${failed > 0 ? ` · ${failed} 失败` : ''}`, failed > 0 ? 'error' : 'success'),
-      c.commits.length > 0 && chip('commits', `⬆ ${c.commits.length} 次提交`, 'suggestion'),
-      c.agents.length > 0 && chip('agents', `⇢ ${c.agents.length} 个派出`, 'permission'),
-      isWorking && start === last && chip('working', '● 进行中', 'warning'),
+    const badges = [
+      nowFlags.failed.length > 0 && { color: 'error', text: `✗ ${nowFlags.failed.length} 失败` },
+      nowFlags.unverified.length > 0 && { color: SYNC_STYLE.未核实.color, text: `? ${nowFlags.unverified.length} 未核实` },
+      nowFlags.deviated.length > 0 && { color: SYNC_STYLE.偏离.color, text: `↯ ${nowFlags.deviated.length} 偏离` },
+    ].filter((b): b is { color: string; text: string } => Boolean(b))
+    const stats = [
+      now.files.length > 0 && `改 ${now.files.length} 个文件`,
+      now.commits.length > 0 && `${now.commits.length} 次提交`,
     ].filter(Boolean)
+    const nowOpen = open.has('now')
+    const hasDetails = badges.length > 0 || now.commits.length > 0
 
-    // 同一条内容在几轮同步块里反复出现时只留一条。
-    const syncItems = SYNC_KINDS.flatMap(k => [...new Set(c.sync[k])].map(t => ({ kind: k, text: t })))
-    const syncOpen = isOpen('sync', false)
-    const syncCounts = SYNC_KINDS.map(k => [k, syncItems.filter(x => x.kind === k).length] as const).filter(([, n]) => n > 0)
+    const history = humans
+      .map((msg, i) => ({ msg, i }))
+      .slice(0, -1)
+      .slice(-HISTORY_SIZE)
+      .reverse()
 
     return (
       <Box flexDirection="column">
-        <Button key="picker" plain onPress={() => flip('picker')}>
-          {`${pickerOpen ? '▾' : '▸'} ${startLabel}　换一条`}
-        </Button>
-        {picker}
-
-        <Box flexDirection="row" flexWrap="wrap" marginTop={1}>
-          {chips.length > 0 ? chips : <Text dimColor>这之后还没有改文件、跑命令。</Text>}
+        <Box flexDirection="column" borderStyle="round" borderColor={focus.color as 'inactive'} paddingX={1}>
+          <Text bold color={focus.color as 'inactive'}>
+            {focus.title}
+          </Text>
+          <Text>{focus.body}</Text>
         </Box>
 
-        {c.questions.length > 0 && (
-          <Box flexDirection="column" borderStyle="round" borderColor="warning" paddingX={1} marginTop={1}>
-            {c.questions.map((q, i) => (
-              <Text key={`q${i}`}>
-                <Text bold color="warning">? 在等你　</Text>
-                {q}
+        {badges.length > 0 && (
+          <Box flexDirection="row" marginTop={1}>
+            {badges.map((b, i) => (
+              <Text key={`b${i}`} bold color={b.color as 'inactive'}>
+                {`${b.text}　`}
               </Text>
             ))}
           </Box>
         )}
+        <Text dimColor>{`你 ${hhmm(last.time)}「${oneLine(last.text, 16)}」之后${stats.length > 0 ? ` · ${stats.join(' · ')}` : ''}`}</Text>
+        {hasDetails && (
+          <Button key="now" plain dimColor onPress={() => flip('now')}>
+            {nowOpen ? '▾ 收起细节' : '▸ 看细节'}
+          </Button>
+        )}
+        {nowOpen && details(now, 'now')}
 
-        {syncItems.length > 0 && (
+        {history.length > 0 && (
           <Box flexDirection="column" marginTop={1}>
-            <Button key="sync" plain onPress={() => flip('sync')}>
-              {`${syncOpen ? '▾' : '▸'} 同步块　${syncCounts.map(([k, n]) => `${SYNC_STYLE[k].icon} ${k} ${n}`).join('　')}`}
-            </Button>
-            {syncOpen &&
-              syncItems.map((x, i) => (
-                <Text key={`s${i}`}>
-                  {'  '}
-                  <Text color={SYNC_STYLE[x.kind].color}>{SYNC_STYLE[x.kind].icon}</Text> {x.text}
-                </Text>
-              ))}
+            <Text dimColor>更早</Text>
+            {history.map(({ msg, i }) => {
+              const key = turnKey(msg)
+              const isOpen = open.has(key)
+              const c = turnOf(msg, i)
+              const f = flags(c)
+              const mark = f.failed.length + f.unverified.length + f.deviated.length > 0 ? ' ·⚠' : ''
+              const result = c.lastText ? ` → ${firstSentence(c.lastText, 24)}` : ''
+              return (
+                <Box key={key} flexDirection="column">
+                  <Button key={`h-${msg.index}`} plain dimColor={!isOpen} onPress={() => flip(key)}>
+                    {`${isOpen ? '▾' : '▸'} ${hhmm(msg.time)} ${oneLine(msg.text, 14)}${result}${mark}`}
+                  </Button>
+                  {isOpen && details(c, key)}
+                </Box>
+              )
+            })}
           </Box>
         )}
-
-        <Box flexDirection="column" marginTop={1}>
-          {turns.map((turn, ti) => {
-            const key = `turn:${turn.start}`
-            const isLatest = ti === turns.length - 1
-            const open = isOpen(key, isLatest)
-            const phases = turn.steps.flatMap(s => ('phase' in s ? [s.phase] : []))
-            const endTime = phases[phases.length - 1]?.end ?? turn.start
-            const errors = phases.reduce((n, ph) => n + ph.errors, 0)
-            const who = turn.from === 'human' ? '你' : turn.from === 'midturn' ? '你（中途）' : '通知'
-            const took = minutes(turn.start, endTime)
-            const header = `${open ? '▾' : '▸'} ${who} ${hhmm(turn.start)}　${oneLine(turn.trigger, 20)}${took ? ` · ${took}` : ''}${!open && phases.length > 0 ? ` · ${phases.length} 段` : ''}${errors > 0 ? ` · ✗${errors}` : ''}`
-            const isLive = isWorking && isLatest
-            return (
-              <Box key={key} flexDirection="column">
-                <Button key={`t-${ti}`} plain dimColor={!open} onPress={() => flip(key)}>
-                  {header}
-                </Button>
-                {open &&
-                  phases.map((ph, pi) => {
-                    const st = PHASE_STYLE[ph.kind]
-                    return (
-                      <Text key={`p${pi}`}>
-                        {'  '}
-                        <Text color={st.color}>{st.icon}</Text> {phaseBrief(ph)}
-                        {ph.errors > 0 && <Text color="error">　✗{ph.errors}</Text>}
-                        {isLive && pi === phases.length - 1 && <Text color="warning">　…进行中</Text>}
-                      </Text>
-                    )
-                  })}
-                {open && !isLive && turn.conclusion && <Text dimColor>{`  ↳ ${turn.conclusion}`}</Text>}
-              </Box>
-            )
-          })}
-        </Box>
       </Box>
     )
   })

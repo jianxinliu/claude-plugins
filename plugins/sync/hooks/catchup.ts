@@ -12,6 +12,8 @@ export type Catchup = {
   agents: string[]
   questions: string[]
   sync: SyncItems
+  // 这段范围里模型最后写的一段文字：干活中是最新的进度说明，结束后是这一轮的回复。
+  lastText?: string
 }
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
@@ -20,9 +22,9 @@ function str(v: unknown): string | undefined {
   return typeof v === 'string' && v !== '' ? v : undefined
 }
 
-// entries：整份记录；startIdx：你选的那条消息在 entries 里的位置，从它之后算起。
+// entries：整份记录；从 startIdx（你的一条消息）之后算到 endIdx 之前（不含，默认到末尾）。
 // lastHumanIdx：你最后一条消息的位置，只有它之后提的问题才算「在等你」，更早的你已经回答过了。
-export function buildCatchup(entries: readonly Entry[], startIdx: number, lastHumanIdx: number): Catchup {
+export function buildCatchup(entries: readonly Entry[], startIdx: number, lastHumanIdx: number, endIdx = entries.length): Catchup {
   const files = new Map<string, number>()
   const commands: { id: string; label: string }[] = []
   const errors = new Set<string>()
@@ -31,7 +33,8 @@ export function buildCatchup(entries: readonly Entry[], startIdx: number, lastHu
   const questions: string[] = []
   const sync: SyncItems = { 决定: [], 假设: [], 未核实: [], 偏离: [] }
 
-  for (let i = startIdx + 1; i < entries.length; i++) {
+  let lastText: string | undefined
+  for (let i = startIdx + 1; i < endIdx; i++) {
     const en = entries[i]
     // 子 agent 的内部过程不算进来，只看它被派出去这件事。
     if (!en || en.isSidechain) continue
@@ -64,6 +67,7 @@ export function buildCatchup(entries: readonly Entry[], startIdx: number, lastHu
       } else if (en.type === 'user' && b.type === 'tool_result' && b.is_error && b.tool_use_id) {
         errors.add(b.tool_use_id)
       } else if (en.type === 'assistant' && b.type === 'text' && b.text) {
+        if (b.text.trim() !== '') lastText = b.text
         const block = findSyncBlock(b.text)
         if (block) {
           const items = parseSync(block.body)
@@ -80,16 +84,16 @@ export function buildCatchup(entries: readonly Entry[], startIdx: number, lastHu
     agents,
     questions,
     sync,
+    lastText,
   }
 }
 
-// 文件都在同一个目录下时，返回这个目录，列表里只写相对路径。
-export function commonDir(paths: readonly string[]): string | undefined {
-  if (paths.length < 2) return undefined
-  const parts = paths.map(p => p.split('/').slice(0, -1))
-  const first = parts[0] ?? []
-  let n = 0
-  while (n < first.length && parts.every(ps => ps[n] === first[n])) n++
-  const dir = first.slice(0, n).join('/')
-  return dir === '' ? undefined : dir
+// 一段回复的第一句：去掉代码块和 markdown 记号，取第一行里第一个句号之前。
+export function firstSentence(text: string, max = 40): string {
+  const line = text.replace(/```[\s\S]*?```/g, '').split('\n').find(l => l.trim() !== '') ?? ''
+  const sentence = (line.split(/(?<=[。！？!?])/)[0] ?? '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/^\s*(#+|>|[-*]|\d+\.)\s+/, '')
+    .trim()
+  return sentence.length > max ? `${sentence.slice(0, max)}…` : sentence
 }

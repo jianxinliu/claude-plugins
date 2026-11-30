@@ -1,7 +1,6 @@
 import { expect, test } from 'claude-code/testing'
-import { buildCatchup, commonDir } from '../hooks/catchup'
+import { buildCatchup, firstSentence } from '../hooks/catchup'
 import { findByKeyword } from '../hooks/progress'
-import { buildTimeline, phaseLine } from '../hooks/timeline'
 import { displayText, humanMessages, parseLines } from '../hooks/transcript'
 
 const human = (text: string, time: string, uuid: string) =>
@@ -70,31 +69,15 @@ test('按关键词找最近一条含它的消息', () => {
   expect(findByKeyword(humans, '不存在')).toBeUndefined()
 })
 
-test('时间线：按动作分段，记账类调用不画，通知另起一轮', () => {
-  const second = humanMessages(ENTRIES)[1]
-  const turns = buildTimeline(ENTRIES, second?.index ?? 0)
-  expect(turns.map(t => [t.from, t.trigger])).toEqual([
-    ['human', '按方案开始'],
-    ['midturn', '再视觉化一些'],
-    ['other', '（后台任务）后台任务结束'],
-  ])
-  const lines = turns[0]?.steps.map(s => ('note' in s ? `说明：${s.note}` : phaseLine(s.phase)))
-  expect(lines).toEqual([
-    '说明：先读代码。',
-    '查看 2 次：a.ts、next',
-    '修改 2 次：a.ts ×2',
-    '运行 2 次：提交原型、跑检查',
-    '派出：查接口',
-  ])
-  const run = turns[0]?.steps.find(s => 'phase' in s && s.phase.kind === '运行')
-  expect(run && 'phase' in run ? run.phase.errors : -1).toBe(1)
-  expect(turns[2]?.steps.map(s => ('note' in s ? s.note : ''))).toEqual(['改好了。'])
-})
-
-test('公共目录：两个以上文件才提', () => {
-  expect(commonDir(['/h/x/a.ts', '/h/x/y/b.ts'])).toBe('/h/x')
-  expect(commonDir(['/h/x/a.ts'])).toBeUndefined()
-  expect(commonDir(['/a/1.ts', '/b/2.ts'])).toBeUndefined()
+test('一轮的范围：到你下一条消息为止；最后一段文字取第一句', () => {
+  const [first, second, last] = humanMessages(ENTRIES)
+  const firstTurn = buildCatchup(ENTRIES, first?.index ?? 0, last?.index ?? 0, second?.index)
+  expect(firstTurn.files.map(f => f.path)).toEqual(['/h/old.ts'])
+  expect(firstTurn.questions).toEqual([])
+  const secondTurn = buildCatchup(ENTRIES, second?.index ?? 0, last?.index ?? 0, last?.index)
+  expect(secondTurn.lastText).toBe('先读代码。')
+  expect(firstSentence('**改好了**。后面还有\n第二行')).toBe('改好了。')
+  expect(firstSentence('```sync\n决定：x\n```\n## 结论：可以用')).toBe('结论：可以用')
 })
 
 test('只有图片的消息显示为 [图片]，斜杠命令不算消息', () => {
