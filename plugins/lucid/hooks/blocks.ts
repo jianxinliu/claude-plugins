@@ -2,7 +2,7 @@
 // 逐行扫描而不是用一个大正则：这样能跳过别的代码块里的示例（比如 ```markdown 里写的 ```chart），
 // 也能让外层用 4 个反引号包住内层带 ``` 的内容（callout 里放命令）。
 
-export const BLOCK_LANGS = ['chart', 'diagram', 'compare', 'steps', 'callout', 'details'] as const
+export const BLOCK_LANGS = ['chart', 'diagram', 'compare', 'steps', 'callout', 'details', 'sync'] as const
 export type BlockLang = (typeof BLOCK_LANGS)[number]
 
 export type Segment =

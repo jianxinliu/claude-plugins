@@ -6,7 +6,7 @@
 | --- | --- |
 | [session-board](plugins/session-board/README.md) | 侧边栏会话面板：按原生分区管理会话（置顶、重命名、移动分区、子会话嵌套），上下文用量，已归档可恢复，可代替原生会话侧边栏 |
 | [cc-im-bridge](https://github.com/jianxinliu/cc-im-bridge) | 把会话接到本地 IM 中转（企微）：收消息进会话、回复发回 IM。项目在自己的仓库里，这里只引用其中的 `mod/cc-im-bridge`；要先按那边的 README 装好中转服务 |
-| [lucid](plugins/lucid/README.md) | 回复里的高亮框、折叠卡、图表、架构图 / 流程图 / 时序图、对比表、步骤清单，图可放大、保存为 PNG/SVG |
+| [lucid](plugins/lucid/README.md) | 回复里的高亮框、折叠卡、图表、架构图 / 流程图 / 时序图、对比表、步骤清单、同步块（回复末尾单列替你做的决定、假设、没核实的事），图可放大、保存为 PNG/SVG |
 
 ## 安装
 
