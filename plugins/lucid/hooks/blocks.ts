@@ -60,3 +60,13 @@ function findClose(lines: readonly string[], from: number, fence: string): numbe
   }
   return -1
 }
+
+// 代码块正文按 JSON 缩进两格排好，给人看源码用；不是合法 JSON 时原样返回。
+export function prettySource(body: string): string {
+  try {
+    return JSON.stringify(JSON.parse(body), null, 2)
+  } catch {
+    // 模型写坏的 JSON 原样显示，读的人才看得出坏在哪。
+    return body.trim()
+  }
+}

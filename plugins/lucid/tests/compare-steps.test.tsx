@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import { bestColumns, compareMarkdown, deltaText, parseCompareSpec, renderCompareSvg } from '../hooks/compare'
 import type { CompareSpec } from '../hooks/compare'
+import { prettySource } from '../hooks/blocks'
 import { parseStepsSpec } from '../hooks/steps'
 import { estimateTextWidth, wrapText } from '../hooks/svg'
 
@@ -120,7 +121,21 @@ test('桌面端：对比表画成 Svg，带放大和保存工具栏', async ($, 
   const svg = await ui.find({ type: 'Svg' })
   expect(String(svg?.props.alt)).toContain('推荐 Kafka')
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['zoom0', 'png0', 'svg0', 'src0'])
+  // 「源码」展开格式化后的 JSON，再点收起
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
+  await ui.press({ key: 'src0' })
+  const code = await ui.find({ type: 'Code' })
+  expect(code?.props.language).toBe('json')
+  expect(String(code?.props.source)).toContain('\n  "columns": [\n    "Kafka",')
+  expect((await ui.find({ type: 'Button', key: 'src0' }))?.props.label).toBe('收起源码')
+  await ui.press({ key: 'src0' })
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
   await ui.unmount()
+})
+
+test('prettySource：合法 JSON 缩进两格，写坏的原样返回', () => {
+  expect(prettySource('{"a":[1,2]}')).toBe('{\n  "a": [\n    1,\n    2\n  ]\n}')
+  expect(prettySource('  {"a": 1,  ')).toBe('{"a": 1,')
 })
 
 // ---------- 步骤清单 ----------
