@@ -3,7 +3,7 @@
 // 单元格内的小条形用长度编码，比只看数字更快比出大小（Cleveland & McGill）；
 // 推荐列和每行最优值用强调色标出，其余保持中性（R3：强调要少而准）。
 
-import { escapeXml, estimateTextWidth, f1, fitText, FONT } from './svg'
+import { escapeXml, estimateTextWidth, f1, fitText, FONT, wrapText } from './svg'
 
 export type CompareValue = number | string | null
 
@@ -119,6 +119,10 @@ const MARGIN = 20
 const ROW_H = 46
 const HEAD_H = 46
 const BAR_H = 4
+// 文字格按列宽折行：最多 4 行，行高 19，上下各留 13。
+const MAX_CELL_LINES = 4
+const CELL_LINE_H = 19
+const CELL_PAD_Y = 13
 
 export function renderCompareSvg(spec: CompareSpec): string {
   const n = spec.columns.length
@@ -140,6 +144,20 @@ export function renderCompareSvg(spec: CompareSpec): string {
     x += w
   }
   const width = x + MARGIN
+
+  // 每格折好的行，以及每行的高度：数字行有条形，保持原高；文字行按最多那格的行数加高。
+  const cellLines = cellTexts.map((row, ri) =>
+    row.map((text, i) => {
+      const r = spec.rows[ri]
+      const d = rec === undefined || i === rec || !r ? undefined : deltaText(r.values[i] ?? null, r.values[rec] ?? null)
+      const room = (colW[i] ?? 120) - 28 - (d ? estimateTextWidth(` ${d}`, 12) + 6 : 0)
+      return wrapText(text, room, MAX_CELL_LINES)
+    }),
+  )
+  const rowH = cellLines.map(row => Math.max(ROW_H, 2 * CELL_PAD_Y + Math.max(1, ...row.map(l => l.length)) * CELL_LINE_H))
+  const rowTop: number[] = []
+  rowH.reduce((acc, h, i) => ((rowTop[i] = acc), acc + h), 0)
+  const bodyH = rowH.reduce((a, b) => a + b, 0)
   let top = MARGIN
   const parts: string[] = []
   if (spec.title) {
@@ -147,12 +165,12 @@ export function renderCompareSvg(spec: CompareSpec): string {
     top += 34
   }
   const tableTop = top
-  const height = tableTop + HEAD_H + spec.rows.length * ROW_H + MARGIN
+  const height = tableTop + HEAD_H + bodyH + MARGIN
 
   // 推荐列整列铺浅色底，最先画，压在最下面。
   if (rec !== undefined) {
     parts.push(
-      `<rect class="tint" x="${f1(colX[rec] ?? 0)}" y="${tableTop}" width="${f1(colW[rec] ?? 0)}" height="${HEAD_H + spec.rows.length * ROW_H}" rx="8"/>`,
+      `<rect class="tint" x="${f1(colX[rec] ?? 0)}" y="${tableTop}" width="${f1(colW[rec] ?? 0)}" height="${HEAD_H + bodyH}" rx="8"/>`,
     )
   }
 
@@ -169,10 +187,14 @@ export function renderCompareSvg(spec: CompareSpec): string {
   parts.push(`<line class="sep" x1="${MARGIN}" x2="${f1(width - MARGIN)}" y1="${tableTop + HEAD_H}" y2="${tableTop + HEAD_H}" stroke-width="1.5"/>`)
 
   spec.rows.forEach((row, ri) => {
-    const y0 = tableTop + HEAD_H + ri * ROW_H
+    const y0 = tableTop + HEAD_H + (rowTop[ri] ?? 0)
+    const h = rowH[ri] ?? ROW_H
     const best = bestColumns(row)
     const nums = row.values.filter((v): v is number => typeof v === 'number')
     const maxAbs = Math.max(0, ...nums.map(Math.abs))
+    const hasBars = nums.length === row.values.length && maxAbs > 0
+    // 有条形的行，文字靠上给条形留位置；纯文字行的第一行和左边的行名在同一条基线上。
+    const firstBaseline = y0 + (hasBars ? 22 : CELL_PAD_Y + 14)
     const cells: string[] = []
     row.values.forEach((v, i) => {
       const cx = (colX[i] ?? 0) + 14
@@ -180,8 +202,12 @@ export function renderCompareSvg(spec: CompareSpec): string {
       // 数字和条形从同一条左边线开始，差值固定靠格子右边，每格位置一致。
       const right = (colX[i] ?? 0) + (colW[i] ?? 120) - 14
       const isBest = best.has(i)
-      const text = cellTexts[ri]?.[i] ?? ''
-      cells.push(`<text class="${isBest ? 't b' : 't'}" x="${f1(cx)}" y="${f1(y0 + 22)}">${escapeXml(text)}</text>`)
+      const lines = cellLines[ri]?.[i] ?? []
+      const tspans =
+        lines.length === 1
+          ? escapeXml(lines[0] ?? '')
+          : lines.map((l, k) => `<tspan x="${f1(cx)}" dy="${k === 0 ? 0 : CELL_LINE_H}">${escapeXml(l)}</tspan>`).join('')
+      cells.push(`<text class="${isBest ? 't b' : 't'}" x="${f1(cx)}" y="${f1(firstBaseline)}">${tspans}</text>`)
       if (rec !== undefined && i !== rec) {
         const d = deltaText(v, row.values[rec] ?? null)
         if (d) {
@@ -189,7 +215,7 @@ export function renderCompareSvg(spec: CompareSpec): string {
         }
       }
       // 这一行全是数字时才画条形：长度按本行最大值的比例。
-      if (typeof v === 'number' && nums.length === row.values.length && maxAbs > 0) {
+      if (typeof v === 'number' && hasBars) {
         const barMax = (colW[i] ?? 120) - 28
         const w = Math.max(2, (Math.abs(v) / maxAbs) * barMax)
         cells.push(`<rect class="bar${isBest ? ' best' : ''}" x="${f1(cx)}" y="${f1(y0 + 31)}" width="${f1(w)}" height="${BAR_H}" rx="2"/>`)
@@ -198,14 +224,14 @@ export function renderCompareSvg(spec: CompareSpec): string {
     const betterHint = row.better === 'higher' ? '越高越好' : row.better === 'lower' ? '越低越好' : undefined
     parts.push(
       `<g class="row">` +
-        `<rect class="rowbg" x="${MARGIN}" y="${y0}" width="${f1(width - 2 * MARGIN)}" height="${ROW_H}"/>` +
-        `<text class="t2" x="${MARGIN}" y="${f1(y0 + (betterHint ? 20 : 27))}">${escapeXml(fitText(row.label, labelW - 16))}</text>` +
+        `<rect class="rowbg" x="${MARGIN}" y="${y0}" width="${f1(width - 2 * MARGIN)}" height="${h}"/>` +
+        `<text class="t2" x="${MARGIN}" y="${f1(y0 + (betterHint ? 20 : CELL_PAD_Y + 14))}">${escapeXml(fitText(row.label, labelW - 16))}</text>` +
         (betterHint ? `<text class="m small" x="${MARGIN}" y="${f1(y0 + 36)}">${betterHint}</text>` : '') +
         cells.join('') +
         `</g>`,
     )
     if (ri < spec.rows.length - 1) {
-      parts.push(`<line class="sep" x1="${MARGIN}" x2="${f1(width - MARGIN)}" y1="${y0 + ROW_H}" y2="${y0 + ROW_H}" stroke-width="1"/>`)
+      parts.push(`<line class="sep" x1="${MARGIN}" x2="${f1(width - MARGIN)}" y1="${y0 + h}" y2="${y0 + h}" stroke-width="1"/>`)
     }
   })
 

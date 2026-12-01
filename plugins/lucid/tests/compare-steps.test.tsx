@@ -3,6 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import { bestColumns, compareMarkdown, deltaText, parseCompareSpec, renderCompareSvg } from '../hooks/compare'
 import type { CompareSpec } from '../hooks/compare'
 import { parseStepsSpec } from '../hooks/steps'
+import { estimateTextWidth, wrapText } from '../hooks/svg'
 
 const fence = (lang: string, body: unknown) => '```' + lang + '\n' + JSON.stringify(body) + '\n```'
 
@@ -71,6 +72,36 @@ test('对比表 SVG：推荐列有底色和「推荐」标记，最优值加粗�
   expect(svg).not.toMatch(/text-anchor="end">80<\/text>/)
   expect(svg).toMatch(/text-anchor="end">-50%<\/text>/)
   expect(svg).toContain('越低越好')
+})
+
+test('wrapText：按宽度折行，英文单词不拆开，超过行数时末行加省略号', () => {
+  expect(wrapText('本机或 WumiLocalDev 上起 poolhub，配置一台真实网关', 200)).toEqual(['本机或 WumiLocalDev 上起', 'poolhub，配置一台真实网关'])
+  expect(wrapText('短', 200)).toEqual(['短'])
+  // 单个词比整行还宽时按字拆
+  expect(wrapText('a'.repeat(40), 100).every(l => l.length <= 13)).toBe(true)
+  const capped = wrapText('一二三四五六七八九十'.repeat(6), 70, 2)
+  expect(capped).toHaveLength(2)
+  expect(capped[1]?.endsWith('…')).toBe(true)
+})
+
+test('对比表 SVG：长文字在格子里折行、行加高，不压到相邻列', () => {
+  const spec = parseCompare({
+    columns: ['A', 'B'],
+    rows: [
+      { label: '要做的事', values: ['本机或 WumiLocalDev 上起 poolhub，配置一台真实网关，再跑一遍全量检查', '短'] },
+      { label: '状态', values: ['可以', '不行'] },
+    ],
+  })
+  const svg = renderCompareSvg(spec)
+  // 第一格折成多行，每行都是独立的 tspan，且都没超出列宽（列宽上限 240，左右各留 14）
+  const firstCell = /<text class="t" x="[\d.]+" y="[\d.]+">((?:<tspan[^>]*>[^<]*<\/tspan>)+)<\/text>/.exec(svg)?.[1] ?? ''
+  const lines = [...firstCell.matchAll(/<tspan[^>]*>([^<]*)<\/tspan>/g)].map(m => m[1] ?? '')
+  expect(lines.length > 1).toBe(true)
+  for (const l of lines) expect(estimateTextWidth(l) <= 240 - 28).toBe(true)
+  // 两行文字的表比单行的高
+  const height = (s: string) => Number(/height="(\d+)"/.exec(s)?.[1])
+  const short = renderCompareSvg(parseCompare({ columns: ['A', 'B'], rows: [{ label: '要做的事', values: ['短', '短'] }, { label: '状态', values: ['可以', '不行'] }] }))
+  expect(height(svg) > height(short)).toBe(true)
 })
 
 test('终端：对比表退成 markdown 表格，推荐列标在表头，最优值加粗', async ($, on) => {
