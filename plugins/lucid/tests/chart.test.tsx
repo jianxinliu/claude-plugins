@@ -128,7 +128,8 @@ test('chart JSON 写错时保留原代码块并说明原因', async ($, on) => {
   const text = fence('chart', '{"type": "pie", "x": ["a"], "series": []}')
   const ui = await $.ui.mount({ ...MSG, surface: 'desktop', props: { text, isFirstOfReply: true } })
   expect(await ui.find({ type: 'Svg' })).toBeUndefined()
-  expect((await ui.find({ type: 'Markdown' }))?.text).toBe(text)
+  // 原文按 JSON 缩进排好，用代码块显示
+  expect((await ui.find({ type: 'Code' }))?.props.source).toBe('{\n  "type": "pie",\n  "x": [\n    "a"\n  ],\n  "series": []\n}')
   expect((await ui.find({ type: 'Text', text: /图表未渲染/ }))?.text).toContain('"pie"')
   await ui.unmount()
 })

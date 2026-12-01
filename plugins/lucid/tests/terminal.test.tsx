@@ -139,10 +139,12 @@ test('终端：图示给连线文字版，写错的块显示原文和原因，�
   engineDrawsText(on)
   stubTerminal(on, { TERM_PROGRAM: 'WarpTerminal' }, { cached: false })
   const flow = { type: 'flow', nodes: [{ id: 'u', label: '用户' }, { id: 'g', label: '网关' }], edges: [{ from: 'u', to: 'g' }] }
-  const text = [fence('diagram', flow), fence('diagram', '{oops'), fence('details', '第一步\n第二步', '推导过程')].join('\n')
+  const text = [fence('diagram', flow), fence('diagram', '{oops'), fence('details', '第一步\n第二步', '推导过程'), fence('diagram', { type: 'tree' })].join('\n')
   const ui = await $.ui.mount({ ...MSG, surface: 'terminal', props: { text, isFirstOfReply: true } })
   expect((await ui.find({ type: 'Markdown', text: /用户/ }))?.text).toBe('- 用户 → 网关')
   expect((await ui.find({ type: 'Text', text: /未渲染/ }))?.text).toContain('JSON 解析失败')
+  // 写错的块：合法 JSON 按缩进显示，写坏的原样显示
+  expect((await ui.findAll({ type: 'Code' })).map(c => c.props.source)).toEqual(['{oops', '{\n  "type": "tree"\n}'])
   expect(await ui.find({ type: 'Button' })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /推导过程/ }))?.text).toBe('▼ 推导过程')
   expect((await ui.find({ type: 'Markdown', text: /第一步/ }))?.text).toBe('第一步\n第二步')

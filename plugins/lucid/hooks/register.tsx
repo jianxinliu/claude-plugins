@@ -1,6 +1,6 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import { splitBlocks } from './blocks'
+import { prettySource, splitBlocks } from './blocks'
 import type { Segment } from './blocks'
 import { CALLOUTS, parseCalloutInfo } from './callout'
 import { chartAlt, DEFAULT_WIDTH, parseChartSpec, renderChartSvg } from './chart'
@@ -110,7 +110,7 @@ export const register: Register = on => {
           terminalNodes.set(
             i,
             <Box key={`err${i}`} flexDirection="column">
-              <Markdown text={seg.raw} />
+              <Code source={prettySource(seg.body)} language="json" />
               <Text dimColor>未渲染：{fig.error}</Text>
             </Box>,
           )
@@ -175,6 +175,8 @@ export const register: Register = on => {
       const { Svg } = $.ui.resolve(e)
       const zoomId = `${e.requestId}:${i}:zoom`
       const isZoomed = open.has(zoomId)
+      const srcId = `${e.requestId}:${i}:src`
+      const isSourceOpen = open.has(srcId)
       let figure: Figure
       try {
         figure = build(isZoomed)
@@ -185,7 +187,7 @@ export const register: Register = on => {
         // 画不出来时把原始代码块和原因一起给出，方便看清模型写错了什么。
         return (
           <Box key={`err${i}`} flexDirection="column">
-            <Markdown text={b.raw} />
+            <Code source={prettySource(b.body)} language="json" />
             <Text dimColor>
               {kindLabel}未渲染：{figure.error}
             </Text>
@@ -199,7 +201,7 @@ export const register: Register = on => {
       // 手机上没有悬停，也没有本机的下载目录，不放工具栏。
       const canSave = e.surface !== 'mobile'
       // 外层占满一行、内容居中；内层按图的大小收缩，悬停工具栏就贴在图的右上角。
-      return (
+      const figureNode = (
         <Box key={`figure${i}`} flexDirection="row" justifyContent="center" width="100%" marginTop={1} marginBottom={1}>
         <Box key={`chart${i}`} flexDirection="column" position="relative">
           <Svg source={svg} alt={figure.alt} width={Math.round(figure.width)} height={displayHeight} isInteractive />
@@ -208,18 +210,30 @@ export const register: Register = on => {
               <Button key={`zoom${i}`} dimColor label={isZoomed ? '还原' : '放大'} onPress={() => toggle(zoomId)} />
               <Button key={`png${i}`} dimColor label="保存 PNG" onPress={() => save(svg, 'png', title)} />
               <Button key={`svg${i}`} dimColor label="保存 SVG" onPress={() => save(svg, 'svg', title)} />
-              <Button
-                key={`src${i}`}
-                dimColor
-                label="复制源码"
-                onPress={async press => {
-                  const r = await $.ui.copy({ text: b.raw, surface: press.surface })
-                  $.ui.toast(r.isCopied ? `已复制${kindLabel}源码` : `复制失败：${r.reason}`)
-                }}
-              />
+              <Button key={`src${i}`} dimColor label={isSourceOpen ? '收起源码' : '源码'} onPress={() => toggle(srcId)} />
             </Box>
           )}
         </Box>
+        </Box>
+      )
+      if (!isSourceOpen) return figureNode
+      // 源码放在图下方、占满一行（不跟着图的宽度收窄）。代码块自带复制按钮，复制的是排好的 JSON；
+      // 「复制为代码块」复制带 ```语言 围栏的原文，贴回对话里还能画成图。
+      return (
+        <Box key={`figwrap${i}`} flexDirection="column" width="100%">
+          {figureNode}
+          <Code source={prettySource(b.body)} language="json" />
+          <Box flexDirection="row" justifyContent="flex-end">
+            <Button
+              key={`rawcopy${i}`}
+              dimColor
+              label="复制为代码块"
+              onPress={async press => {
+                const r = await $.ui.copy({ text: b.raw, surface: press.surface })
+                $.ui.toast(r.isCopied ? `已复制${kindLabel}代码块` : `复制失败：${r.reason}`)
+              }}
+            />
+          </Box>
         </Box>
       )
     }
@@ -256,7 +270,7 @@ export const register: Register = on => {
       if (!parsed.ok) {
         return (
           <Box key={`err${i}`} flexDirection="column">
-            <Markdown text={b.raw} />
+            <Code source={prettySource(b.body)} language="json" />
             <Text dimColor>步骤清单未渲染：{parsed.error}</Text>
           </Box>
         )

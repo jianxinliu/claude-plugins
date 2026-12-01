@@ -2,7 +2,9 @@ import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import { bestColumns, compareMarkdown, deltaText, parseCompareSpec, renderCompareSvg } from '../hooks/compare'
 import type { CompareSpec } from '../hooks/compare'
+import { prettySource } from '../hooks/blocks'
 import { parseStepsSpec } from '../hooks/steps'
+import { estimateTextWidth, wrapText } from '../hooks/svg'
 
 const fence = (lang: string, body: unknown) => '```' + lang + '\n' + JSON.stringify(body) + '\n```'
 
@@ -73,6 +75,50 @@ test('对比表 SVG：推荐列有底色和「推荐」标记，最优值加粗�
   expect(svg).toContain('越低越好')
 })
 
+test('wrapText：按宽度折行，英文单词不拆开，超过行数时末行加省略号', () => {
+  expect(wrapText('本机或 WumiLocalDev 上起 poolhub，配置一台真实网关', 200)).toEqual(['本机或 WumiLocalDev 上起', 'poolhub，配置一台真实网关'])
+  expect(wrapText('短', 200)).toEqual(['短'])
+  // 单个词比整行还宽时按字拆
+  expect(wrapText('a'.repeat(40), 100).every(l => l.length <= 13)).toBe(true)
+  const capped = wrapText('一二三四五六七八九十'.repeat(6), 70, 2)
+  expect(capped).toHaveLength(2)
+  expect(capped[1]?.endsWith('…')).toBe(true)
+  // 截断时不把下一行拼进来，单词不粘连；有行被丢掉就一定带省略号
+  expect(wrapText('alpha beta gamma delta epsilon zeta eta theta', 60, 2)).toEqual(['alpha', 'beta…'])
+  // 逗号、句号不落到行首：把上一行最后一个字一起带下来
+  expect(wrapText('配置一台真实网关，再跑一遍', 112)).toEqual(['配置一台真实网', '关，再跑一遍'])
+})
+
+test('对比表 SVG：有条形的行不折行，太长就截断，条形不压字', () => {
+  const svg = renderCompareSvg(
+    parseCompare({ columns: ['A', 'B'], recommend: 0, rows: [{ label: '吞吐', values: [1234567, 4.5], unit: 'requests per second across the whole cluster', better: 'higher' }] }),
+  )
+  expect(svg).not.toContain('<tspan x=')
+  expect(svg).toContain('1,234,567 requests')
+  expect(svg).toMatch(/1,234,567 [^<]*…<\/text>/)
+  expect(svg.match(/class="bar/g)?.length).toBe(2)
+})
+
+test('对比表 SVG：长文字在格子里折行、行加高，不压到相邻列', () => {
+  const spec = parseCompare({
+    columns: ['A', 'B'],
+    rows: [
+      { label: '要做的事', values: ['本机或 WumiLocalDev 上起 poolhub，配置一台真实网关，再跑一遍全量检查', '短'] },
+      { label: '状态', values: ['可以', '不行'] },
+    ],
+  })
+  const svg = renderCompareSvg(spec)
+  // 第一格折成多行，每行都是独立的 tspan，且都没超出列宽（列宽上限 240，左右各留 14）
+  const firstCell = /<text class="t" x="[\d.]+" y="[\d.]+">((?:<tspan[^>]*>[^<]*<\/tspan>)+)<\/text>/.exec(svg)?.[1] ?? ''
+  const lines = [...firstCell.matchAll(/<tspan[^>]*>([^<]*)<\/tspan>/g)].map(m => m[1] ?? '')
+  expect(lines.length > 1).toBe(true)
+  for (const l of lines) expect(estimateTextWidth(l) <= 240 - 28).toBe(true)
+  // 两行文字的表比单行的高
+  const height = (s: string) => Number(/height="(\d+)"/.exec(s)?.[1])
+  const short = renderCompareSvg(parseCompare({ columns: ['A', 'B'], rows: [{ label: '要做的事', values: ['短', '短'] }, { label: '状态', values: ['可以', '不行'] }] }))
+  expect(height(svg) > height(short)).toBe(true)
+})
+
 test('终端：对比表退成 markdown 表格，推荐列标在表头，最优值加粗', async ($, on) => {
   engineDrawsText(on)
   const ui = await $.ui.mount({ ...MSG, surface: 'terminal', props: { text: fence('compare', MQ), isFirstOfReply: true } })
@@ -84,12 +130,35 @@ test('终端：对比表退成 markdown 表格，推荐列标在表头，最优�
 })
 
 test('桌面端：对比表画成 Svg，带放大和保存工具栏', async ($, on) => {
+  const copied: string[] = []
+  on('ui.copy', (_, c) => {
+    copied.push(c.text)
+    return { value: { isCopied: true } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }))
   engineDrawsText(on)
   const ui = await $.ui.mount({ ...MSG, surface: 'desktop', props: { text: fence('compare', MQ), isFirstOfReply: true } })
   const svg = await ui.find({ type: 'Svg' })
   expect(String(svg?.props.alt)).toContain('推荐 Kafka')
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['zoom0', 'png0', 'svg0', 'src0'])
+  // 「源码」展开格式化后的 JSON，再点收起
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
+  await ui.press({ key: 'src0' })
+  const code = await ui.find({ type: 'Code' })
+  expect(code?.props.language).toBe('json')
+  expect(String(code?.props.source)).toContain('\n  "columns": [\n    "Kafka",')
+  expect((await ui.find({ type: 'Button', key: 'src0' }))?.props.label).toBe('收起源码')
+  // 「复制为代码块」复制带围栏的原文，贴回对话还能画成图
+  await ui.press({ key: 'rawcopy0' })
+  expect(copied).toEqual([fence('compare', MQ)])
+  await ui.press({ key: 'src0' })
+  expect(await ui.find({ type: 'Code' })).toBeUndefined()
   await ui.unmount()
+})
+
+test('prettySource：合法 JSON 缩进两格，写坏的原样返回', () => {
+  expect(prettySource('{"a":[1,2]}')).toBe('{\n  "a": [\n    1,\n    2\n  ]\n}')
+  expect(prettySource('  {"a": 1,  ')).toBe('{"a": 1,')
 })
 
 // ---------- 步骤清单 ----------
