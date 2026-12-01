@@ -124,6 +124,12 @@ const MAX_CELL_LINES = 4
 const CELL_LINE_H = 19
 const CELL_PAD_Y = 13
 
+// 这一行全是数字、且不全为 0 时才画条形。
+function hasBarsRow(row: CompareRow): boolean {
+  const nums = row.values.filter((v): v is number => typeof v === 'number')
+  return nums.length === row.values.length && nums.some(v => v !== 0)
+}
+
 export function renderCompareSvg(spec: CompareSpec): string {
   const n = spec.columns.length
   const labelW = Math.min(200, Math.max(96, ...spec.rows.map(r => estimateTextWidth(r.label) + 24)))
@@ -145,15 +151,17 @@ export function renderCompareSvg(spec: CompareSpec): string {
   }
   const width = x + MARGIN
 
-  // 每格折好的行，以及每行的高度：数字行有条形，保持原高；文字行按最多那格的行数加高。
-  const cellLines = cellTexts.map((row, ri) =>
-    row.map((text, i) => {
-      const r = spec.rows[ri]
+  // 每格折好的行，以及每行的高度：有条形的行只放一行（条形紧贴在文字下面，折行会压到字），
+  // 放不下就截断；文字行按最多那格的行数加高。
+  const cellLines = cellTexts.map((row, ri) => {
+    const r = spec.rows[ri]
+    const bars = r !== undefined && hasBarsRow(r)
+    return row.map((text, i) => {
       const d = rec === undefined || i === rec || !r ? undefined : deltaText(r.values[i] ?? null, r.values[rec] ?? null)
       const room = (colW[i] ?? 120) - 28 - (d ? estimateTextWidth(` ${d}`, 12) + 6 : 0)
-      return wrapText(text, room, MAX_CELL_LINES)
-    }),
-  )
+      return bars ? [fitText(text, room)] : wrapText(text, room, MAX_CELL_LINES)
+    })
+  })
   const rowH = cellLines.map(row => Math.max(ROW_H, 2 * CELL_PAD_Y + Math.max(1, ...row.map(l => l.length)) * CELL_LINE_H))
   const rowTop: number[] = []
   rowH.reduce((acc, h, i) => ((rowTop[i] = acc), acc + h), 0)
@@ -192,7 +200,7 @@ export function renderCompareSvg(spec: CompareSpec): string {
     const best = bestColumns(row)
     const nums = row.values.filter((v): v is number => typeof v === 'number')
     const maxAbs = Math.max(0, ...nums.map(Math.abs))
-    const hasBars = nums.length === row.values.length && maxAbs > 0
+    const hasBars = hasBarsRow(row)
     // 有条形的行，文字靠上给条形留位置；纯文字行的第一行和左边的行名在同一条基线上。
     const firstBaseline = y0 + (hasBars ? 22 : CELL_PAD_Y + 14)
     const cells: string[] = []

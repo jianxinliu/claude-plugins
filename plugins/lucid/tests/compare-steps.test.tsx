@@ -83,6 +83,20 @@ test('wrapText：按宽度折行，英文单词不拆开，超过行数时末行
   const capped = wrapText('一二三四五六七八九十'.repeat(6), 70, 2)
   expect(capped).toHaveLength(2)
   expect(capped[1]?.endsWith('…')).toBe(true)
+  // 截断时不把下一行拼进来，单词不粘连；有行被丢掉就一定带省略号
+  expect(wrapText('alpha beta gamma delta epsilon zeta eta theta', 60, 2)).toEqual(['alpha', 'beta…'])
+  // 逗号、句号不落到行首：把上一行最后一个字一起带下来
+  expect(wrapText('配置一台真实网关，再跑一遍', 112)).toEqual(['配置一台真实网', '关，再跑一遍'])
+})
+
+test('对比表 SVG：有条形的行不折行，太长就截断，条形不压字', () => {
+  const svg = renderCompareSvg(
+    parseCompare({ columns: ['A', 'B'], recommend: 0, rows: [{ label: '吞吐', values: [1234567, 4.5], unit: 'requests per second across the whole cluster', better: 'higher' }] }),
+  )
+  expect(svg).not.toContain('<tspan x=')
+  expect(svg).toContain('1,234,567 requests')
+  expect(svg).toMatch(/1,234,567 [^<]*…<\/text>/)
+  expect(svg.match(/class="bar/g)?.length).toBe(2)
 })
 
 test('对比表 SVG：长文字在格子里折行、行加高，不压到相邻列', () => {
@@ -116,6 +130,12 @@ test('终端：对比表退成 markdown 表格，推荐列标在表头，最优�
 })
 
 test('桌面端：对比表画成 Svg，带放大和保存工具栏', async ($, on) => {
+  const copied: string[] = []
+  on('ui.copy', (_, c) => {
+    copied.push(c.text)
+    return { value: { isCopied: true } } as never
+  })
+  on('ui.toast', () => ({ value: undefined }))
   engineDrawsText(on)
   const ui = await $.ui.mount({ ...MSG, surface: 'desktop', props: { text: fence('compare', MQ), isFirstOfReply: true } })
   const svg = await ui.find({ type: 'Svg' })
@@ -128,6 +148,9 @@ test('桌面端：对比表画成 Svg，带放大和保存工具栏', async ($, 
   expect(code?.props.language).toBe('json')
   expect(String(code?.props.source)).toContain('\n  "columns": [\n    "Kafka",')
   expect((await ui.find({ type: 'Button', key: 'src0' }))?.props.label).toBe('收起源码')
+  // 「复制为代码块」复制带围栏的原文，贴回对话还能画成图
+  await ui.press({ key: 'rawcopy0' })
+  expect(copied).toEqual([fence('compare', MQ)])
   await ui.press({ key: 'src0' })
   expect(await ui.find({ type: 'Code' })).toBeUndefined()
   await ui.unmount()

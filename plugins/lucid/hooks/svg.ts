@@ -40,7 +40,10 @@ export function fitText(s: string, maxWidth: number, fontSize = FONT): string {
   return `${out}…`
 }
 
-// 按估算宽度折行，最多 maxLines 行，超出的末行截断加省略号。
+// 不放在行首的标点：遇到它要换行时，把上一行最后一个字一起带到下一行。
+const NO_LINE_START = new Set([...'，。、；：！？）」』》〉】’”…,.;:!?)]}'])
+
+// 按估算宽度折行，最多 maxLines 行；有行被丢掉时，末行以省略号结尾。
 // 英文单词、数字、路径这类连续的半角字符尽量不拆开；中文逐字可断。单个词比整行还宽时才按字拆。
 export function wrapText(s: string, maxWidth: number, maxLines = Infinity, fontSize = FONT): string[] {
   const tokens = s.match(/[\x21-\x7e]+\s*|\s+|[^\s\x21-\x7e]/g) ?? []
@@ -54,6 +57,14 @@ export function wrapText(s: string, maxWidth: number, maxLines = Infinity, fontS
     if (line === '' && token.trim() === '') continue
     if (estimateTextWidth(line + token.trimEnd(), fontSize) <= maxWidth) {
       line += token
+      continue
+    }
+    const chars = [...line]
+    const last = chars[chars.length - 1]
+    if (NO_LINE_START.has(token) && chars.length > 1 && last !== undefined && last.trim() !== '') {
+      line = chars.slice(0, -1).join('')
+      push()
+      line = last + token
       continue
     }
     if (estimateTextWidth(token.trimEnd(), fontSize) <= maxWidth) {
@@ -70,6 +81,8 @@ export function wrapText(s: string, maxWidth: number, maxLines = Infinity, fontS
   push()
   if (lines.length <= maxLines) return lines
   const kept = lines.slice(0, maxLines)
-  kept[maxLines - 1] = fitText(`${kept[maxLines - 1]}${lines[maxLines] ?? ''}`, maxWidth, fontSize)
+  let tail = [...(kept[maxLines - 1] ?? '')]
+  while (tail.length > 0 && estimateTextWidth(`${tail.join('')}…`, fontSize) > maxWidth) tail = tail.slice(0, -1)
+  kept[maxLines - 1] = `${tail.join('').trimEnd()}…`
   return kept
 }

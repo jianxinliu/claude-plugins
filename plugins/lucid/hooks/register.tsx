@@ -110,7 +110,7 @@ export const register: Register = on => {
           terminalNodes.set(
             i,
             <Box key={`err${i}`} flexDirection="column">
-              <Markdown text={seg.raw} />
+              <Code source={prettySource(seg.body)} language="json" />
               <Text dimColor>未渲染：{fig.error}</Text>
             </Box>,
           )
@@ -201,7 +201,7 @@ export const register: Register = on => {
       // 手机上没有悬停，也没有本机的下载目录，不放工具栏。
       const canSave = e.surface !== 'mobile'
       // 外层占满一行、内容居中；内层按图的大小收缩，悬停工具栏就贴在图的右上角。
-      return (
+      const figureNode = (
         <Box key={`figure${i}`} flexDirection="row" justifyContent="center" width="100%" marginTop={1} marginBottom={1}>
         <Box key={`chart${i}`} flexDirection="column" position="relative">
           <Svg source={svg} alt={figure.alt} width={Math.round(figure.width)} height={displayHeight} isInteractive />
@@ -213,9 +213,27 @@ export const register: Register = on => {
               <Button key={`src${i}`} dimColor label={isSourceOpen ? '收起源码' : '源码'} onPress={() => toggle(srcId)} />
             </Box>
           )}
-          {/* 源码展开在图下方，格式化后的 JSON；代码块自带复制按钮。 */}
-          {isSourceOpen && <Code source={prettySource(b.body)} language="json" />}
         </Box>
+        </Box>
+      )
+      if (!isSourceOpen) return figureNode
+      // 源码放在图下方、占满一行（不跟着图的宽度收窄）。代码块自带复制按钮，复制的是排好的 JSON；
+      // 「复制为代码块」复制带 ```语言 围栏的原文，贴回对话里还能画成图。
+      return (
+        <Box key={`figwrap${i}`} flexDirection="column" width="100%">
+          {figureNode}
+          <Code source={prettySource(b.body)} language="json" />
+          <Box flexDirection="row" justifyContent="flex-end">
+            <Button
+              key={`rawcopy${i}`}
+              dimColor
+              label="复制为代码块"
+              onPress={async press => {
+                const r = await $.ui.copy({ text: b.raw, surface: press.surface })
+                $.ui.toast(r.isCopied ? `已复制${kindLabel}代码块` : `复制失败：${r.reason}`)
+              }}
+            />
+          </Box>
         </Box>
       )
     }
