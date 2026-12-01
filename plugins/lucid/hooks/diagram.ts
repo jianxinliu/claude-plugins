@@ -1,8 +1,9 @@
 // 把 ```diagram 代码块（JSON）画成流程图 / 架构图（type: "flow"）或时序图（type: "sequence"）。
-// 纯函数，不依赖 DOM / Node；排版是简化的分层布局（Sugiyama 的思路），不引第三方库。
+// 纯函数，不依赖 DOM / Node；流程图的排版用 dagre（vendor/dagre，MIT），时序图自己排。
 // 依据：顺序与关系属于空间型信息，用图比用文字快（docs 里的 R9）；节点不宜过多，
 // 工作记忆约 4±1 个组块，所以技能里建议一张图 7 个节点左右，上限这里放宽到 40。
 
+import dagre from '../vendor/dagre/dagre.mjs'
 import { escapeXml, estimateTextWidth, f1, fitText, FONT } from './svg'
 
 export type NodeKind = 'box' | 'db' | 'user' | 'external' | 'queue'
@@ -197,10 +198,11 @@ const STYLE =
   `.title{font-size:17px;font-weight:600}.b{font-weight:600}.small{font-size:12px}${themeCss(LIGHT)}` +
   `@media (prefers-color-scheme:dark){${themeCss(DARK)}}</style>`
 
+// 箭头大小随线宽缩放（markerUnits 默认按线宽算）；高亮线更粗，箭头的基准尺寸相应调小，画出来和普通箭头差不多大。
 const MARKERS =
   `<defs>` +
   `<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="arrow" d="M0 0L10 5L0 10z"/></marker>` +
-  `<marker id="ahon" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="arrow on" d="M0 0L10 5L0 10z"/></marker>` +
+  `<marker id="ahon" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="arrow on" d="M0 0L10 5L0 10z"/></marker>` +
   `</defs>`
 
 const MAX_SVG_CHARS = 120_000
@@ -225,235 +227,177 @@ export function renderDiagramSvg(spec: DiagramSpec): string {
   return spec.type === 'flow' ? renderFlow(spec) : renderSequence(spec)
 }
 
+// 节点文字里的 \n 只在图上分行；写进一行文字（替代说明、终端文字版）时换成空格。
+export function flatLabel(label: string): string {
+  return label.replace(/\s*\n\s*/g, ' ').trim()
+}
+
 export function diagramAlt(spec: DiagramSpec): string {
   if (spec.type === 'flow') {
     const kind = spec.groups.length > 0 ? '架构图' : '流程图'
     return `${kind}${spec.title ? `「${spec.title}」` : ''}：${spec.nodes.length} 个节点（${spec.nodes
       .slice(0, 6)
-      .map(n => n.label)
+      .map(n => flatLabel(n.label))
       .join('、')}${spec.nodes.length > 6 ? '等' : ''}），${spec.edges.length} 条连线`
   }
   return `时序图${spec.title ? `「${spec.title}」` : ''}：${spec.actors.join('、')} 之间 ${spec.steps.filter(s => s.kind === 'message').length} 条消息`
 }
 
 // ---------- 流程图 / 架构图 ----------
+// 排版交给 dagre（成熟的分层布局库，见 vendor/dagre）：分层、减少交叉、节点间距、分组边框、
+// 连线折点和连线标签的位置都由它算，标签会占住自己的位置，不压节点和分组标题。
+// 这里只负责量好每个节点、标签有多大，再按算出的坐标画。
 
 const NODE_MIN_W = 96
-const NODE_MAX_W = 220
-const NODE_H = 42
-const GROUP_PAD = 14
-const GROUP_LABEL = 20
-const DUMMY_SIZE = 14
-const BULGE = 34
+const NODE_MAX_W = 240
+const NODE_PAD_X = 16
+const NODE_PAD_Y = 12
+const LINE_H = 18
+const GROUP_PAD = 16
+const GROUP_LABEL = 22
+const EDGE_LABEL_MAX = 180
+const EDGE_LABEL_H = 20
 
-// 一个排版单元：真实节点，或长连线在中间层插入的虚拟点（让连线从节点之间穿过去，而不是压在节点上）。
-type Item = {
-  id: string
-  node?: FlowNode
-  group: number
-  rank: number
-  order: number
-  w: number
-  h: number
-  x: number
-  y: number
-  label: string
-}
+type Pt = { x: number; y: number }
 
+export type PlacedNode = { node: FlowNode; lines: string[]; x: number; y: number; w: number; h: number }
+export type PlacedGroup = { group: FlowGroup; index: number; x: number; y: number; w: number; h: number }
+export type PlacedEdge = { edge: FlowEdge; points: Pt[]; label?: { text: string; x: number; y: number; w: number } }
 export type FlowLayout = {
-  items: Map<string, Item>
-  // 每条边经过的虚拟点，按从起点到终点的顺序。
-  routes: string[][]
+  nodes: Map<string, PlacedNode>
+  groups: PlacedGroup[]
+  edges: PlacedEdge[]
   width: number
   height: number
 }
 
-// 在有向图里找回边（成环的那几条），分层时把它们反过来算。
-function backEdges(nodes: readonly string[], edges: readonly { a: string; b: string }[]): Set<number> {
-  const out = new Map<string, number[]>()
-  edges.forEach((e, i) => out.set(e.a, [...(out.get(e.a) ?? []), i]))
-  const state = new Map<string, 'visiting' | 'done'>()
-  const back = new Set<number>()
-  const visit = (id: string) => {
-    state.set(id, 'visiting')
-    for (const ei of out.get(id) ?? []) {
-      const to = edges[ei]?.b ?? ''
-      const st = state.get(to)
-      if (st === 'visiting') back.add(ei)
-      else if (st === undefined) visit(to)
-    }
-    state.set(id, 'done')
-  }
-  for (const n of nodes) if (!state.has(n)) visit(n)
-  return back
+// 节点文字按 \n 分行，每行太长就截断。
+function nodeLines(label: string): string[] {
+  const lines = label
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l !== '')
+    .map(l => fitText(l, NODE_MAX_W - 2 * NODE_PAD_X))
+  return lines.length > 0 ? lines : ['']
 }
 
-// 最长路径分层：层号 = 所有前驱层号的最大值 + 1。edges 必须无环。
-function longestPath(nodes: readonly string[], edges: readonly { a: string; b: string }[]): Map<string, number> {
-  const preds = new Map<string, string[]>()
-  for (const e of edges) preds.set(e.b, [...(preds.get(e.b) ?? []), e.a])
-  const rank = new Map<string, number>()
-  const rankOf = (id: string): number => {
-    const known = rank.get(id)
-    if (known !== undefined) return known
-    rank.set(id, 0)
-    const r = Math.max(-1, ...(preds.get(id) ?? []).map(rankOf)) + 1
-    rank.set(id, r)
-    return r
-  }
-  for (const n of nodes) rankOf(n)
-  return rank
-}
+const groupKey = (id: string) => `group:${id}`
 
 export function layoutFlow(spec: FlowSpec): FlowLayout {
-  const ids = spec.nodes.map(n => n.id)
-  const raw = spec.edges.map(e => ({ a: e.from, b: e.to })).filter(e => e.a !== e.b)
-  const nodeBack = backEdges(ids, raw)
-  const dag = raw.map((e, i) => (nodeBack.has(i) ? { a: e.b, b: e.a } : e))
-
-  // 分组的节点占一段连续的层（一个「带」），组框在层方向上就不会互相交叠。
-  // 不在组里的节点各自算一个单元。单元之间先排出先后，再在各单元内部分层。
-  const groupIndex = new Map(spec.groups.map((g, i) => [g.id, i]))
-  const byId = new Map(spec.nodes.map(n => [n.id, n]))
-  const unitOf = (id: string) => {
-    const g = byId.get(id)?.group
-    return g === undefined ? `node:${id}` : `group:${g}`
-  }
-  const units = [...new Set(ids.map(unitOf))]
-  const unitEdges = dag.map(e => ({ a: unitOf(e.a), b: unitOf(e.b) })).filter(e => e.a !== e.b)
-  const unitBack = backEdges(units, unitEdges)
-  const unitRank = longestPath(units, unitEdges.map((e, i) => (unitBack.has(i) ? { a: e.b, b: e.a } : e)))
-  const innerRank = longestPath(ids, dag.filter(e => unitOf(e.a) === unitOf(e.b)))
-  const bandCount = Math.max(...units.map(u => unitRank.get(u) ?? 0)) + 1
-  const bandHeight = Array.from({ length: bandCount }, () => 1)
-  for (const id of ids) {
-    const band = unitRank.get(unitOf(id)) ?? 0
-    bandHeight[band] = Math.max(bandHeight[band] ?? 1, (innerRank.get(id) ?? 0) + 1)
-  }
-  const bandStart: number[] = []
-  bandHeight.reduce((acc, h, i) => ((bandStart[i] = acc), acc + h), 0)
-  const rankOf = (id: string) => (bandStart[unitRank.get(unitOf(id)) ?? 0] ?? 0) + (innerRank.get(id) ?? 0)
-
-  const items = new Map<string, Item>()
-  for (const n of spec.nodes) {
-    const label = fitText(n.label, NODE_MAX_W - 24)
-    const w = Math.max(NODE_MIN_W, Math.min(NODE_MAX_W, estimateTextWidth(label) + 32))
-    const group = n.group === undefined ? -1 : (groupIndex.get(n.group) ?? -1)
-    items.set(n.id, { id: n.id, node: n, group, rank: rankOf(n.id), order: 0, w, h: NODE_H, x: 0, y: 0, label })
-  }
-
-  // 向下跨了不止一层的边，在中间每层插一个虚拟点；同组内的边，虚拟点也算在组里。
-  const adjDown = new Map<string, string[]>()
-  const adjUp = new Map<string, string[]>()
-  const link = (a: string, b: string) => {
-    adjDown.set(a, [...(adjDown.get(a) ?? []), b])
-    adjUp.set(b, [...(adjUp.get(b) ?? []), a])
-  }
-  const routes: string[][] = spec.edges.map((e, i) => {
-    const a = items.get(e.from)
-    const b = items.get(e.to)
-    if (!a || !b || e.from === e.to || b.rank <= a.rank) return []
-    const sameGroup = a.group === b.group && a.group >= 0
-    const chain: string[] = []
-    let prev = a.id
-    for (let r = a.rank + 1; r < b.rank; r++) {
-      const id = `~${i}:${r}`
-      items.set(id, { id, group: sameGroup ? a.group : -1, rank: r, order: 0, w: DUMMY_SIZE, h: DUMMY_SIZE, x: 0, y: 0, label: '' })
-      link(prev, id)
-      chain.push(id)
-      prev = id
-    }
-    link(prev, b.id)
-    return chain
-  })
-
-  const layerCount = Math.max(...[...items.values()].map(it => it.rank)) + 1
-  const layers: Item[][] = Array.from({ length: layerCount }, () => [])
-  for (const it of items.values()) layers[it.rank]?.push(it)
-  // 层内排序：先按分组（同组挨在一起），组内按相邻层的重心，来回扫几遍减少交叉。
-  const setOrder = () => layers.forEach(layer => layer.forEach((it, i) => (it.order = i)))
-  layers.forEach(layer => layer.sort((p, q) => p.group - q.group))
-  setOrder()
-  const bary = (it: Item, adj: Map<string, string[]>) => {
-    const ns = adj.get(it.id) ?? []
-    return ns.length === 0 ? it.order : ns.reduce((s, id) => s + (items.get(id)?.order ?? 0), 0) / ns.length
-  }
-  for (let sweep = 0; sweep < 6; sweep++) {
-    const down = sweep % 2 === 0
-    for (let k = 0; k < layerCount; k++) {
-      const r = down ? k : layerCount - 1 - k
-      const layer = layers[r] ?? []
-      const adj = down ? adjUp : adjDown
-      const keyed = layer.map(it => ({ it, b: bary(it, adj) }))
-      keyed.sort((p, q) => p.it.group - q.it.group || p.b - q.b)
-      layers[r] = keyed.map(k2 => k2.it)
-      setOrder()
-    }
-  }
-
-  // 两个轴：rank 轴（层与层之间）和 order 轴（同一层里并排）。TB 时 rank 轴是 y，LR 时是 x。
   const horizontal = spec.direction === 'LR'
-  const hasGroups = spec.groups.length > 0
-  const rankGap = horizontal ? 84 : hasGroups ? 76 : 60
-  const orderGap = horizontal ? 22 : 28
-  // 横向排时组标签在框的上沿，占的是 order 轴方向，相邻两组之间要多留出标签的高度。
-  const groupGap = GROUP_PAD * 2 + 12 + (horizontal ? GROUP_LABEL : 0)
-  const onRank = (it: Item) => (horizontal ? it.w : it.h)
-  const onOrder = (it: Item) => (horizontal ? it.h : it.w)
+  const g = new dagre.graphlib.Graph({ compound: true, multigraph: true })
+  // ranksep 要放得下分组标题：组框的上沿和组里第一层节点之间隔一个 ranksep。
+  g.setGraph({ rankdir: horizontal ? 'LR' : 'TB', nodesep: 36, ranksep: GROUP_LABEL + 2 * GROUP_PAD, edgesep: 18, marginx: 0, marginy: 0 })
+  g.setDefaultEdgeLabel(() => ({}))
 
-  const offsets = layers.map(layer => {
-    let cursor = 0
-    let prev: Item | undefined
-    return layer.map(it => {
-      if (prev) cursor += it.group !== prev.group ? groupGap : orderGap
-      const at = cursor
-      cursor += onOrder(it)
-      prev = it
-      return { at, end: cursor }
-    })
-  })
-  const extents = offsets.map(o => o[o.length - 1]?.end ?? 0)
-  const maxExtent = Math.max(...extents)
-  const rankSizes = layers.map(layer => Math.max(0, ...layer.filter(it => it.node).map(onRank)))
+  const used = new Set(spec.nodes.flatMap(n => (n.group === undefined ? [] : [n.group])))
+  for (const grp of spec.groups) if (used.has(grp.id)) g.setNode(groupKey(grp.id), {})
 
-  const titleSpace = spec.title ? 32 : 0
-  const firstHasGroup = (layers[0] ?? []).some(it => it.node !== undefined && it.group >= 0)
-  const groupTop = hasGroups && (horizontal || firstHasGroup) ? GROUP_PAD + GROUP_LABEL : 0
-  const orderStart = MARGIN + (hasGroups ? GROUP_PAD : 0) + (horizontal ? titleSpace + groupTop : 0)
-  let rankCursor = MARGIN + (horizontal ? (hasGroups ? GROUP_PAD : 0) : titleSpace + groupTop)
-  layers.forEach((layer, r) => {
-    const shift = (maxExtent - (extents[r] ?? 0)) / 2
-    const size = rankSizes[r] ?? 0
-    layer.forEach((it, o) => {
-      const along = orderStart + (offsets[r]?.[o]?.at ?? 0) + shift
-      const across = rankCursor + (size - onRank(it)) / 2
-      if (horizontal) {
-        it.x = across
-        it.y = along
-      } else {
-        it.x = along
-        it.y = across
-      }
-    })
-    rankCursor += size + rankGap
-  })
-  rankCursor -= rankGap
+  const sizes = new Map<string, { lines: string[]; w: number; h: number }>()
+  for (const n of spec.nodes) {
+    const lines = nodeLines(n.label)
+    const textW = Math.max(...lines.map(l => estimateTextWidth(l)))
+    const w = Math.max(NODE_MIN_W, Math.min(NODE_MAX_W, textW + 2 * NODE_PAD_X))
+    const h = 2 * NODE_PAD_Y + lines.length * LINE_H
+    sizes.set(n.id, { lines, w, h })
+    g.setNode(n.id, { width: w, height: h })
+    if (n.group !== undefined) g.setParent(n.id, groupKey(n.group))
+  }
 
-  const pad = MARGIN + (hasGroups ? GROUP_PAD : 0)
-  // 向上回头的边绕到外侧，画布要给它留出位置。
-  const hasBackward = spec.edges.some(e => {
-    const a = items.get(e.from)
-    const b = items.get(e.to)
-    return a && b && b.rank < a.rank - 1
+  const labelTexts = spec.edges.map(e => (e.label ? fitText(e.label, EDGE_LABEL_MAX, 12) : undefined))
+  spec.edges.forEach((e, i) => {
+    const text = labelTexts[i]
+    const w = text === undefined ? 0 : estimateTextWidth(text, 12) + 12
+    g.setEdge(e.from, e.to, { width: w, height: text === undefined ? 0 : EDGE_LABEL_H, labelpos: 'c' }, `e${i}`)
   })
-  const room = hasBackward ? BULGE + 20 : 0
+
+  dagre.layout(g)
+
+  const byId = new Map(spec.nodes.map(n => [n.id, n]))
+  const nodes = new Map<string, PlacedNode>()
+  for (const n of spec.nodes) {
+    const at = g.node(n.id)
+    const size = sizes.get(n.id)
+    if (!at || !size) continue
+    nodes.set(n.id, { node: n, lines: size.lines, x: (at.x ?? 0) - size.w / 2, y: (at.y ?? 0) - size.h / 2, w: size.w, h: size.h })
+  }
+
+  const edges: PlacedEdge[] = spec.edges.map((e, i) => {
+    const at = g.edge(e.from, e.to, `e${i}`)
+    const points = (at?.points ?? []).map(p => ({ x: p.x, y: p.y }))
+    const text = labelTexts[i]
+    const label =
+      text === undefined || at?.x === undefined || at.y === undefined
+        ? undefined
+        : { text, x: at.x, y: at.y, w: estimateTextWidth(text, 12) + 12 }
+    return { edge: e, points, label }
+  })
+
+  // 组框按成员节点和组内连线的标签收紧（dagre 给的组框在上下各多留一层，显得松）。
+  // dagre 已保证组外节点不落在它的组框里，收紧后的框在它里面，所以也不会压到组外节点。
+  // 标题画在框内上沿，框的上方多留出标题的高度。
+  const groups: PlacedGroup[] = []
+  spec.groups.forEach((grp, index) => {
+    if (!used.has(grp.id)) return
+    const inGroup = (id: string) => byId.get(id)?.group === grp.id
+    const boxes = [
+      ...spec.nodes.filter(n => n.group === grp.id).flatMap(n => {
+        const p = nodes.get(n.id)
+        return p ? [{ x0: p.x, y0: p.y, x1: p.x + p.w, y1: p.y + p.h }] : []
+      }),
+      ...edges.flatMap(e =>
+        e.label && inGroup(e.edge.from) && inGroup(e.edge.to)
+          ? [{ x0: e.label.x - e.label.w / 2, y0: e.label.y - EDGE_LABEL_H / 2, x1: e.label.x + e.label.w / 2, y1: e.label.y + EDGE_LABEL_H / 2 }]
+          : [],
+      ),
+    ]
+    const x0 = Math.min(...boxes.map(b => b.x0)) - GROUP_PAD
+    const y0 = Math.min(...boxes.map(b => b.y0)) - GROUP_PAD - GROUP_LABEL
+    const x1 = Math.max(...boxes.map(b => b.x1)) + GROUP_PAD
+    const y1 = Math.max(...boxes.map(b => b.y1)) + GROUP_PAD
+    const labelW = estimateTextWidth(grp.label, 12) + 20
+    groups.push({ group: grp, index, x: x0, y: y0, w: Math.max(x1 - x0, labelW), h: y1 - y0 })
+  })
+
+  // 把所有内容挪进画布：左上留边距，上方留标题。
+  const boxes = [
+    ...[...nodes.values()].map(n => ({ x0: n.x, y0: n.y, x1: n.x + n.w, y1: n.y + n.h })),
+    ...groups.map(gr => ({ x0: gr.x, y0: gr.y, x1: gr.x + gr.w, y1: gr.y + gr.h })),
+    ...edges.flatMap(e => [
+      ...e.points.map(p => ({ x0: p.x, y0: p.y, x1: p.x, y1: p.y })),
+      ...(e.label ? [{ x0: e.label.x - e.label.w / 2, y0: e.label.y - EDGE_LABEL_H / 2, x1: e.label.x + e.label.w / 2, y1: e.label.y + EDGE_LABEL_H / 2 }] : []),
+    ]),
+  ]
+  const minX = Math.min(...boxes.map(b => b.x0))
+  const minY = Math.min(...boxes.map(b => b.y0))
+  const maxX = Math.max(...boxes.map(b => b.x1))
+  const maxY = Math.max(...boxes.map(b => b.y1))
+  const titleSpace = spec.title ? 34 : 0
+  const dx = MARGIN - minX
+  const dy = MARGIN + titleSpace - minY
+  for (const n of nodes.values()) {
+    n.x += dx
+    n.y += dy
+  }
+  for (const gr of groups) {
+    gr.x += dx
+    gr.y += dy
+  }
+  for (const e of edges) {
+    for (const p of e.points) {
+      p.x += dx
+      p.y += dy
+    }
+    if (e.label) {
+      e.label.x += dx
+      e.label.y += dy
+    }
+  }
   const titleWidth = spec.title ? estimateTextWidth(spec.title, 17) + 2 * MARGIN : 0
-  const width = Math.max(titleWidth, horizontal ? rankCursor + pad : orderStart + maxExtent + pad + room)
-  const height = horizontal ? orderStart + maxExtent + pad + room : rankCursor + pad
-  return { items, routes, width, height }
+  return { nodes, groups, edges, width: Math.max(titleWidth, maxX - minX + 2 * MARGIN), height: maxY - minY + titleSpace + 2 * MARGIN }
 }
 
-function nodeShape(p: Item & { node: FlowNode }, cls: string): string {
+function nodeShape(p: PlacedNode, cls: string): string {
   const { x, y, w, h } = p
   switch (p.node.kind) {
     case 'db': {
@@ -477,164 +421,78 @@ function nodeShape(p: Item & { node: FlowNode }, cls: string): string {
   }
 }
 
-type Pt = { x: number; y: number }
-type Side = 'top' | 'bottom' | 'left' | 'right'
+const CORNER = 12
 
-// 同一侧连出多条边时，把连接点沿这一侧错开，避免箭头叠在一起。
-function anchor(p: Item, side: Side, index: number, count: number): Pt {
-  const frac = (index + 1) / (count + 1)
-  if (side === 'top') return { x: p.x + p.w * frac, y: p.y }
-  if (side === 'bottom') return { x: p.x + p.w * frac, y: p.y + p.h }
-  if (side === 'left') return { x: p.x, y: p.y + p.h * frac }
-  return { x: p.x + p.w, y: p.y + p.h * frac }
-}
-
-const center = (p: Item): Pt => ({ x: p.x + p.w / 2, y: p.y + p.h / 2 })
-
-// 依次经过各点的平滑曲线：每段两端的切线沿 rank 轴方向，看起来像从上一层「流」到下一层。
-function smoothPath(points: readonly Pt[], horizontal: boolean): string {
-  const [first, ...rest] = points
+// 依次连接各点的折线，拐角处用小圆弧过渡。dagre 给的点里包括连线标签的中心，线正好穿过标签；
+// 首尾两点落在节点边上，箭头方向沿最后一段。不用样条曲线：它在拐点附近会冲过头，绕出 S 形和小钩。
+function roundedPath(points: readonly Pt[]): string {
+  const [first] = points
   if (!first) return ''
   let d = `M${f1(first.x)} ${f1(first.y)}`
-  let prev = first
-  for (const p of rest) {
-    const c1 = horizontal ? { x: (prev.x + p.x) / 2, y: prev.y } : { x: prev.x, y: (prev.y + p.y) / 2 }
-    const c2 = horizontal ? { x: (prev.x + p.x) / 2, y: p.y } : { x: p.x, y: (prev.y + p.y) / 2 }
-    d += `C${f1(c1.x)} ${f1(c1.y)} ${f1(c2.x)} ${f1(c2.y)} ${f1(p.x)} ${f1(p.y)}`
-    prev = p
+  for (let i = 1; i < points.length; i++) {
+    const p = points[i] as Pt
+    const next = points[i + 1]
+    if (!next) {
+      d += `L${f1(p.x)} ${f1(p.y)}`
+      break
+    }
+    const prev = points[i - 1] as Pt
+    const inLen = Math.hypot(p.x - prev.x, p.y - prev.y)
+    const outLen = Math.hypot(next.x - p.x, next.y - p.y)
+    const r = Math.min(CORNER, inLen / 2, outLen / 2)
+    if (r < 0.5) continue
+    const a = { x: p.x - ((p.x - prev.x) / inLen) * r, y: p.y - ((p.y - prev.y) / inLen) * r }
+    const c = { x: p.x + ((next.x - p.x) / outLen) * r, y: p.y + ((next.y - p.y) / outLen) * r }
+    d += `L${f1(a.x)} ${f1(a.y)}Q${f1(p.x)} ${f1(p.y)} ${f1(c.x)} ${f1(c.y)}`
   }
   return d
 }
 
 function renderFlow(spec: FlowSpec): string {
-  const { items, routes, width, height } = layoutFlow(spec)
-  const horizontal = spec.direction === 'LR'
+  const layout = layoutFlow(spec)
   const hl = new Set(spec.highlight)
-  const nodes = [...items.values()].filter((it): it is Item & { node: FlowNode } => it.node !== undefined)
   const parts: string[] = []
 
   if (spec.title) parts.push(`<text class="t title" x="${MARGIN}" y="${MARGIN + 14}">${escapeXml(spec.title)}</text>`)
 
   // 组框画在最下层。
-  spec.groups.forEach((g, i) => {
-    const members = nodes.filter(p => p.node.group === g.id)
-    if (members.length === 0) return
-    const x0 = Math.min(...members.map(p => p.x)) - GROUP_PAD
-    const y0 = Math.min(...members.map(p => p.y)) - GROUP_PAD - GROUP_LABEL
-    const x1 = Math.max(...members.map(p => p.x + p.w)) + GROUP_PAD
-    const y1 = Math.max(...members.map(p => p.y + p.h)) + GROUP_PAD
-    const c = i % LIGHT.groups.length
+  for (const gr of layout.groups) {
+    const c = gr.index % LIGHT.groups.length
     parts.push(
-      `<rect class="g${c}" x="${f1(x0)}" y="${f1(y0)}" width="${f1(x1 - x0)}" height="${f1(y1 - y0)}" rx="10" stroke-width="1"/>` +
-        `<text class="gl${c} small b" x="${f1(x0 + 10)}" y="${f1(y0 + 15)}">${escapeXml(fitText(g.label, x1 - x0 - 20, 12))}</text>`,
+      `<rect class="g${c}" x="${f1(gr.x)}" y="${f1(gr.y)}" width="${f1(gr.w)}" height="${f1(gr.h)}" rx="10" stroke-width="1"/>` +
+        `<text class="gl${c} small b" x="${f1(gr.x + 10)}" y="${f1(gr.y + 16)}">${escapeXml(fitText(gr.group.label, gr.w - 20, 12))}</text>`,
     )
-  })
-
-  // 每条边从哪一侧出、从哪一侧进。
-  const sides = spec.edges.map((e): [Side, Side] | undefined => {
-    const a = items.get(e.from)
-    const b = items.get(e.to)
-    if (!a || !b || e.from === e.to) return undefined
-    if (b.rank === a.rank - 1) return horizontal ? ['left', 'right'] : ['top', 'bottom']
-    if (b.rank < a.rank) return horizontal ? ['bottom', 'bottom'] : ['right', 'right']
-    if (b.rank === a.rank) {
-      const forward = a.order < b.order
-      if (horizontal) return forward ? ['bottom', 'top'] : ['top', 'bottom']
-      return forward ? ['right', 'left'] : ['left', 'right']
-    }
-    return horizontal ? ['right', 'left'] : ['bottom', 'top']
-  })
-  // 连接点按对端（或第一个虚拟点）的位置排序，减少交叉。
-  const slots = new Map<string, { edge: number; toward: Pt }[]>()
-  spec.edges.forEach((e, i) => {
-    const s = sides[i]
-    const a = items.get(e.from)
-    const b = items.get(e.to)
-    if (!s || !a || !b) return
-    const route = routes[i] ?? []
-    const nearA = items.get(route[0] ?? e.to) ?? b
-    const nearB = items.get(route[route.length - 1] ?? e.from) ?? a
-    const ka = `${e.from}:${s[0]}`
-    const kb = `${e.to}:${s[1]}`
-    slots.set(ka, [...(slots.get(ka) ?? []), { edge: i, toward: center(nearA) }])
-    slots.set(kb, [...(slots.get(kb) ?? []), { edge: i, toward: center(nearB) }])
-  })
-  for (const list of slots.values()) list.sort((p, q) => (horizontal ? p.toward.y - q.toward.y : p.toward.x - q.toward.x))
-  const slotOf = (key: string, edge: number) => {
-    const list = slots.get(key) ?? []
-    return { index: list.findIndex(s => s.edge === edge), count: list.length }
   }
 
   const labels: string[] = []
-  spec.edges.forEach((e, i) => {
-    const a = items.get(e.from)
-    const b = items.get(e.to)
-    if (!a || !b) return
+  for (const pe of layout.edges) {
+    const e = pe.edge
     const on = hl.has(e.from) && hl.has(e.to)
-    const marker = on ? 'url(#ahon)' : 'url(#ah)'
     const dash = e.dashed ? ' stroke-dasharray="6 4"' : ''
-    let d: string
-    let mid: Pt
-    const s = sides[i]
-    if (e.from === e.to || !s) {
-      // 自环：从右侧绕出去再回来。
-      const p = { x: a.x + a.w, y: a.y + a.h * 0.3 }
-      const q = { x: a.x + a.w, y: a.y + a.h * 0.75 }
-      d = `M${f1(p.x)} ${f1(p.y)}C${f1(p.x + 40)} ${f1(p.y - 16)} ${f1(q.x + 40)} ${f1(q.y + 16)} ${f1(q.x)} ${f1(q.y)}`
-      mid = { x: p.x + 34, y: (p.y + q.y) / 2 }
-    } else {
-      const sa = slotOf(`${e.from}:${s[0]}`, i)
-      const sb = slotOf(`${e.to}:${s[1]}`, i)
-      const p = anchor(a, s[0], sa.index, sa.count)
-      const q = anchor(b, s[1], sb.index, sb.count)
-      if (b.rank === a.rank - 1) {
-        d = smoothPath([p, q], horizontal)
-        mid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }
-      } else if (b.rank < a.rank) {
-        // 跨多层回头的边绕到这几层所有节点的外侧，不压在中间的节点上。
-        const between = nodes.filter(n => n.rank >= b.rank && n.rank <= a.rank)
-        if (horizontal) {
-          const y = Math.max(...between.map(n => n.y + n.h)) + BULGE
-          d = `M${f1(p.x)} ${f1(p.y)}C${f1(p.x)} ${f1(y)} ${f1(q.x)} ${f1(y)} ${f1(q.x)} ${f1(q.y)}`
-          mid = { x: (p.x + q.x) / 2, y: y - BULGE * 0.25 }
-        } else {
-          const x = Math.max(...between.map(n => n.x + n.w)) + BULGE
-          d = `M${f1(p.x)} ${f1(p.y)}C${f1(x)} ${f1(p.y)} ${f1(x)} ${f1(q.y)} ${f1(q.x)} ${f1(q.y)}`
-          mid = { x: x - BULGE * 0.25, y: (p.y + q.y) / 2 }
-        }
-      } else if (b.rank === a.rank) {
-        d = smoothPath([p, q], !horizontal)
-        mid = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 }
-      } else {
-        const via = (routes[i] ?? []).map(id => items.get(id)).filter((it): it is Item => it !== undefined).map(center)
-        const points = [p, ...via, q]
-        d = smoothPath(points, horizontal)
-        // 标签放在第一段的中点：那一段在两层之间的空隙里，不会压到节点。
-        const next = points[1] ?? q
-        mid = { x: (p.x + next.x) / 2, y: (p.y + next.y) / 2 }
-      }
-    }
-    parts.push(`<path class="edge${on ? ' on' : ''}" d="${d}" stroke-width="${on ? 2.2 : 1.5}"${dash} marker-end="${marker}"/>`)
-    if (e.label) {
-      const text = fitText(e.label, 160, 12)
-      const w = estimateTextWidth(text, 12) + 10
+    parts.push(
+      `<path class="edge${on ? ' on' : ''}" d="${roundedPath(pe.points)}" stroke-width="${on ? 2.2 : 1.5}"${dash} marker-end="url(#${on ? 'ahon' : 'ah'})"/>`,
+    )
+    if (pe.label) {
+      const { x, y, w, text } = pe.label
       labels.push(
-        `<rect class="lbl" x="${f1(mid.x - w / 2)}" y="${f1(mid.y - 10)}" width="${f1(w)}" height="18" rx="4"/>` +
-          `<text class="t2 small" x="${f1(mid.x)}" y="${f1(mid.y + 3)}" text-anchor="middle">${escapeXml(text)}</text>`,
+        `<rect class="lbl" x="${f1(x - w / 2)}" y="${f1(y - EDGE_LABEL_H / 2)}" width="${f1(w)}" height="${EDGE_LABEL_H}" rx="4"/>` +
+          `<text class="t2 small" x="${f1(x)}" y="${f1(y)}" text-anchor="middle" dominant-baseline="central">${escapeXml(text)}</text>`,
       )
     }
-  })
-
-  for (const p of nodes) {
-    const on = hl.has(p.node.id)
-    parts.push(
-      nodeShape(p, on ? 'hl' : 'node') +
-        `<text class="t${on ? ' b' : ''}" x="${f1(p.x + p.w / 2 - (p.node.kind === 'queue' ? 8 : 0))}" y="${f1(p.y + p.h / 2)}" text-anchor="middle" dominant-baseline="central">${escapeXml(p.label)}</text>`,
-    )
   }
-  // 连线标签最后画，压在节点和线上面，保证读得到。
+
+  for (const p of layout.nodes.values()) {
+    const on = hl.has(p.node.id)
+    const cx = p.x + p.w / 2 - (p.node.kind === 'queue' ? 8 : 0)
+    const top = p.y + p.h / 2 - ((p.lines.length - 1) * LINE_H) / 2
+    const text = p.lines
+      .map((l, k) => `<text class="t${on ? ' b' : ''}${k > 0 ? ' t2 small' : ''}" x="${f1(cx)}" y="${f1(top + k * LINE_H)}" text-anchor="middle" dominant-baseline="central">${escapeXml(l)}</text>`)
+      .join('')
+    parts.push(nodeShape(p, on ? 'hl' : 'node') + text)
+  }
+  // 连线标签最后画：dagre 已给它们留了位置，最后画只是保证线不压在字上。
   parts.push(...labels)
-  return wrapSvg(width, height, parts.join(''))
+  return wrapSvg(layout.width, layout.height, parts.join(''))
 }
 
 // ---------- 时序图 ----------

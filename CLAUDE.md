@@ -53,6 +53,8 @@ claude plugin validate .
 
 - **worktree 里跑 `tsc -p plugins/<名字>` 之前，先确认 `.claude-plugin/types/` 在**：这个目录由引擎加载插件时生成、不进 git，新 worktree 里没有。缺了它 `tsconfig.json` 的 `extends` 落空，`tsc` 按默认配置把每个 `.ts` 编译成同名 `.js` 写在源码旁边（2026-11-30 在 lucid 里生成了 16 个，核对都有同名源文件、未被跟踪后删掉）。从已加载的开发版或 `~/.claude/plugins/cache/` 里同版本引擎的插件复制一份过来。
 
+- **插件里单个模块文件不能超过 1 MiB**：超了整个模块加载失败（`… is over 1048576 bytes and was not read`）。要引第三方库，先看它打包后的单文件大小（2026-12-01：ELK 1.6 MB 用不了，换成 dagre 107 KB）。第三方代码原样放进插件的 `vendor/<库名>/`，只在前后加几行包成 ES 模块，连同许可证一起放；模块里只能 `import` 插件自己目录下的文件。
+
 ## 发布前
 
 插件一旦 `--scope user` 安装，之后新开的会话都会加载它。凡是会定时调用工具、写文件、发请求的改动，先在开发 mod（dev-mods）里跑一个刷新周期，确认没有副作用（例如看 `tool-results` 目录有没有新文件），再装到全局。

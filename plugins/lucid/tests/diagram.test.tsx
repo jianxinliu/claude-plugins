@@ -1,6 +1,6 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
-import { layoutFlow, parseDiagramSpec, renderDiagramSvg } from '../hooks/diagram'
+import { diagramAlt, layoutFlow, parseDiagramSpec, renderDiagramSvg } from '../hooks/diagram'
 import type { DiagramSpec, FlowSpec } from '../hooks/diagram'
 
 const fence = (body: unknown) => '```diagram\n' + JSON.stringify(body) + '\n```'
@@ -75,36 +75,90 @@ test('parseDiagramSpec：引用不存在的节点、分组、参与者都给出�
   expect(parseError({ type: 'sequence', actors: ['A', 'B'], messages: [{ note: 'n', over: 'Z' }] })).toContain('over')
 })
 
-test('流程图：节点分层不重叠，同组节点的层连续（组框不交叠），回头的边不参与分层', () => {
-  const spec = parse(ARCH) as FlowSpec
-  const { items } = layoutFlow(spec)
-  const at = (id: string) => items.get(id)
-  expect(at('user')?.rank).toBe(0)
-  expect(at('order')?.rank).toBe(1)
-  expect(at('stock')?.rank).toBe(2)
-  expect(at('db')?.rank).toBe(3)
-  // 每层的节点在 y 方向不重叠
-  const real = [...items.values()].filter(it => it.node)
-  for (const p of real) {
-    for (const q of real) {
-      if (p === q) continue
-      const overlap = p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h
-      expect(overlap).toBe(false)
+type Box = { x: number; y: number; w: number; h: number }
+const overlaps = (p: Box, q: Box) => p.x < q.x + q.w && q.x < p.x + p.w && p.y < q.y + q.h && q.y < p.y + p.h
+const inside = (p: Box, outer: Box) => p.x >= outer.x && p.y >= outer.y && p.x + p.w <= outer.x + outer.w && p.y + p.h <= outer.y + outer.h
+
+// 截图里排乱过的那张图：跨组的回头线、带标签的长连线、两行的节点文字。
+const POOLHUB = {
+  type: 'flow',
+  title: '平台转发上号操作，授权在实例上完成',
+  groups: [
+    { id: 'hub', label: 'PoolHub 平台' },
+    { id: 'ins', label: '实例 A / B / …（各客户处）' },
+  ],
+  nodes: [
+    { id: 'who', label: '管理员 / 租户', kind: 'user' },
+    { id: 'web', label: '控制台\n(租户只看上号页)', group: 'hub' },
+    { id: 'api', label: '上号转发 + 上报收集', group: 'hub' },
+    { id: 'hb', label: '心跳子服务\n(aiHeartbeat)', group: 'hub' },
+    { id: 'ops', label: '导出监听 /ops/v1/*', group: 'ins' },
+    { id: 'gw', label: 'sub2apiw', group: 'ins' },
+    { id: 'up', label: 'Anthropic', kind: 'external' },
+  ],
+  edges: [
+    { from: 'who', to: 'web' },
+    { from: 'web', to: 'api' },
+    { from: 'api', to: 'ops', label: '签名的上号请求（入站）' },
+    { from: 'ops', to: 'gw' },
+    { from: 'gw', to: 'up', label: '经账号代理换 token' },
+    { from: 'gw', to: 'api', label: '账号上报（出站，签名）', style: 'dashed' },
+    { from: 'gw', to: 'hb', label: 'GET /heartbeat', style: 'dashed' },
+  ],
+  highlight: ['api', 'ops'],
+}
+
+for (const [name, json] of [['ARCH', ARCH], ['POOLHUB', POOLHUB]] as const) {
+  test(`流程图 ${name}：节点互不重叠，连线标签不压节点，组框装下成员、不装组外节点`, () => {
+    const spec = parse(json) as FlowSpec
+    const layout = layoutFlow(spec)
+    const nodes = [...layout.nodes.values()]
+    expect(nodes).toHaveLength(spec.nodes.length)
+    for (const p of nodes) for (const q of nodes) if (p !== q) expect(overlaps(p, q)).toBe(false)
+    for (const e of layout.edges) {
+      if (!e.label) continue
+      const box = { x: e.label.x - e.label.w / 2, y: e.label.y - 10, w: e.label.w, h: 20 }
+      for (const n of nodes) expect(overlaps(box, n)).toBe(false)
     }
+    for (const g of layout.groups) {
+      for (const n of nodes) {
+        if (n.node.group === g.group.id) expect(inside(n, g)).toBe(true)
+        else expect(overlaps(n, g)).toBe(false)
+      }
+    }
+    // 画布装得下所有东西
+    for (const n of nodes) expect(n.x >= 0 && n.y >= 0 && n.x + n.w <= layout.width && n.y + n.h <= layout.height).toBe(true)
+  })
+}
+
+test('流程图：上下游按 TB 从上往下排，连线两端落在节点边上，回头的线方向不变', () => {
+  const layout = layoutFlow(parse(ARCH) as FlowSpec)
+  const y = (id: string) => layout.nodes.get(id)?.y ?? NaN
+  // 只按连线定上下：db 只连着 order（没有 stock→db），和 stock 同层是对的。
+  expect(y('user') < y('order') && y('order') < y('stock') && y('order') < y('db')).toBe(true)
+  const near = (a: number, b: number) => Math.abs(a - b) < 1.5
+  for (const e of layout.edges) {
+    const from = layout.nodes.get(e.edge.from)
+    const to = layout.nodes.get(e.edge.to)
+    const first = e.points[0]
+    const last = e.points[e.points.length - 1]
+    if (!from || !to || !first || !last) throw new Error('缺节点或折点')
+    const onBorder = (n: Box, pt: { x: number; y: number }) =>
+      ((near(pt.x, n.x) || near(pt.x, n.x + n.w)) && pt.y >= n.y - 1 && pt.y <= n.y + n.h + 1) ||
+      ((near(pt.y, n.y) || near(pt.y, n.y + n.h)) && pt.x >= n.x - 1 && pt.x <= n.x + n.w + 1)
+    expect(onBorder(from, first)).toBe(true)
+    expect(onBorder(to, last)).toBe(true)
   }
 })
 
-test('流程图：跨层的边经过中间层的虚拟点，不从节点上穿过', () => {
-  const spec = parse(ARCH) as FlowSpec
-  const { items, routes } = layoutFlow(spec)
-  // order(1) → db(3) 跨了一层，中间有一个虚拟点，且它不和 stock 重叠
-  const route = routes[2] ?? []
-  expect(route).toHaveLength(1)
-  const dummy = items.get(route[0] ?? '')
-  const stock = items.get('stock')
-  expect(dummy?.rank).toBe(2)
-  if (!dummy || !stock) throw new Error('缺节点')
-  expect(dummy.x + dummy.w <= stock.x || stock.x + stock.w <= dummy.x).toBe(true)
+test('流程图：节点文字按 \\n 分行，多一行节点就高一行', () => {
+  const layout = layoutFlow(parse(POOLHUB) as FlowSpec)
+  expect(layout.nodes.get('web')?.lines).toEqual(['控制台', '(租户只看上号页)'])
+  expect((layout.nodes.get('web')?.h ?? 0) - (layout.nodes.get('api')?.h ?? 0)).toBe(18)
+  const svg = renderDiagramSvg(parse(POOLHUB))
+  expect(svg).toContain('>(租户只看上号页)</text>')
+  // 写成一行文字时换成空格
+  expect(diagramAlt(parse(POOLHUB))).toContain('控制台 (租户只看上号页)')
 })
 
 test('流程图 SVG：高亮节点和两端都高亮的边用强调色，组框、虚线、标签都画出', () => {
@@ -117,11 +171,11 @@ test('流程图 SVG：高亮节点和两端都高亮的边用强调色，组框�
   expect(svg).toContain('>回调</text>')
 })
 
-test('流程图 LR：rank 轴沿 x 展开', () => {
+test('流程图 LR：从左往右排', () => {
   const spec = parse({ type: 'flow', direction: 'LR', nodes: [{ id: 'a' }, { id: 'b' }, { id: 'c' }], edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }] }) as FlowSpec
-  const { items } = layoutFlow(spec)
-  const xs = ['a', 'b', 'c'].map(id => items.get(id)?.x ?? 0)
-  const ys = ['a', 'b', 'c'].map(id => items.get(id)?.y ?? 0)
+  const layout = layoutFlow(spec)
+  const xs = ['a', 'b', 'c'].map(id => layout.nodes.get(id)?.x ?? 0)
+  const ys = ['a', 'b', 'c'].map(id => layout.nodes.get(id)?.y ?? 0)
   expect(xs[0]! < xs[1]! && xs[1]! < xs[2]!).toBe(true)
   expect(new Set(ys).size).toBe(1)
 })
