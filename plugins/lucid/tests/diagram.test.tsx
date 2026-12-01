@@ -131,6 +131,33 @@ for (const [name, json] of [['ARCH', ARCH], ['POOLHUB', POOLHUB]] as const) {
   })
 }
 
+test('流程图：分组名再长，组框也不撑宽去压组外节点；标题按框宽截断', () => {
+  // 组外节点 b 排在组的右边时，曾被为标题撑宽的组框盖住。
+  const layout = layoutFlow(
+    parse({
+      type: 'flow',
+      groups: [{ id: 'g', label: '实例 A / B / …（各客户处）很长的分组名' }],
+      nodes: [{ id: 'r', label: '根' }, { id: 'a', label: 'A', group: 'g' }, { id: 'b', label: 'B' }],
+      edges: [{ from: 'r', to: 'b' }, { from: 'r', to: 'a' }],
+    }) as FlowSpec,
+  )
+  const group = layout.groups[0]
+  const b = layout.nodes.get('b')
+  if (!group || !b) throw new Error('缺组或节点')
+  expect(overlaps(group, b)).toBe(false)
+})
+
+test('流程图：节点 id 写成和分组同名的样子，也不会被当成分组', () => {
+  const layout = layoutFlow(
+    parse({ type: 'flow', groups: [{ id: 'x', label: 'X' }], nodes: [{ id: 'group:x', label: '撞名' }, { id: 'm', label: 'M', group: 'x' }], edges: [{ from: 'group:x', to: 'm' }] }) as FlowSpec,
+  )
+  const n = layout.nodes.get('group:x')
+  const m = layout.nodes.get('m')
+  if (!n || !m) throw new Error('缺节点')
+  expect(overlaps(n, m)).toBe(false)
+  expect(n.h).toBe(42)
+})
+
 test('流程图：上下游按 TB 从上往下排，连线两端落在节点边上，回头的线方向不变', () => {
   const layout = layoutFlow(parse(ARCH) as FlowSpec)
   const y = (id: string) => layout.nodes.get(id)?.y ?? NaN
@@ -178,6 +205,11 @@ test('流程图 LR：从左往右排', () => {
   const ys = ['a', 'b', 'c'].map(id => layout.nodes.get(id)?.y ?? 0)
   expect(xs[0]! < xs[1]! && xs[1]! < xs[2]!).toBe(true)
   expect(new Set(ys).size).toBe(1)
+})
+
+test('时序图：高亮的自调用和其他高亮消息一样粗，箭头不变小', () => {
+  const svg = renderDiagramSvg(parse({ type: 'sequence', actors: ['A', 'B'], messages: [{ from: 'A', to: 'A', text: '自查', highlight: true }] }))
+  expect(svg).toMatch(/stroke-width="2.2"[^>]*marker-end="url\(#ahon\)"/)
 })
 
 test('时序图 SVG：编号、回复用虚线、自调用、便签、高亮消息', () => {

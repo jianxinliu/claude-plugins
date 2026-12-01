@@ -281,7 +281,11 @@ function nodeLines(label: string): string[] {
   return lines.length > 0 ? lines : ['']
 }
 
-const groupKey = (id: string) => `group:${id}`
+type Bounds = { x0: number; y0: number; x1: number; y1: number }
+const labelBox = (l: { x: number; y: number; w: number }): Bounds => ({ x0: l.x - l.w / 2, y0: l.y - EDGE_LABEL_H / 2, x1: l.x + l.w / 2, y1: l.y + EDGE_LABEL_H / 2 })
+
+// 分组在 dagre 里也是一个节点。名字加一个节点 id 里不会出现的控制字符前缀，免得和模型写的节点 id 撞名。
+const groupKey = (id: string) => `\u0001group:${id}`
 
 export function layoutFlow(spec: FlowSpec): FlowLayout {
   const horizontal = spec.direction === 'LR'
@@ -304,11 +308,15 @@ export function layoutFlow(spec: FlowSpec): FlowLayout {
     if (n.group !== undefined) g.setParent(n.id, groupKey(n.group))
   }
 
-  const labelTexts = spec.edges.map(e => (e.label ? fitText(e.label, EDGE_LABEL_MAX, 12) : undefined))
+  // 标签的宽度交给 dagre 占位，画的时候用同一个值，两边不会对不上。
+  const labelSizes = spec.edges.map(e => {
+    if (!e.label) return undefined
+    const text = fitText(e.label, EDGE_LABEL_MAX, 12)
+    return { text, w: estimateTextWidth(text, 12) + 12 }
+  })
   spec.edges.forEach((e, i) => {
-    const text = labelTexts[i]
-    const w = text === undefined ? 0 : estimateTextWidth(text, 12) + 12
-    g.setEdge(e.from, e.to, { width: w, height: text === undefined ? 0 : EDGE_LABEL_H, labelpos: 'c' }, `e${i}`)
+    const size = labelSizes[i]
+    g.setEdge(e.from, e.to, { width: size?.w ?? 0, height: size ? EDGE_LABEL_H : 0, labelpos: 'c' }, `e${i}`)
   })
 
   dagre.layout(g)
@@ -325,11 +333,8 @@ export function layoutFlow(spec: FlowSpec): FlowLayout {
   const edges: PlacedEdge[] = spec.edges.map((e, i) => {
     const at = g.edge(e.from, e.to, `e${i}`)
     const points = (at?.points ?? []).map(p => ({ x: p.x, y: p.y }))
-    const text = labelTexts[i]
-    const label =
-      text === undefined || at?.x === undefined || at.y === undefined
-        ? undefined
-        : { text, x: at.x, y: at.y, w: estimateTextWidth(text, 12) + 12 }
+    const size = labelSizes[i]
+    const label = size === undefined || at?.x === undefined || at.y === undefined ? undefined : { ...size, x: at.x, y: at.y }
     return { edge: e, points, label }
   })
 
@@ -346,17 +351,15 @@ export function layoutFlow(spec: FlowSpec): FlowLayout {
         return p ? [{ x0: p.x, y0: p.y, x1: p.x + p.w, y1: p.y + p.h }] : []
       }),
       ...edges.flatMap(e =>
-        e.label && inGroup(e.edge.from) && inGroup(e.edge.to)
-          ? [{ x0: e.label.x - e.label.w / 2, y0: e.label.y - EDGE_LABEL_H / 2, x1: e.label.x + e.label.w / 2, y1: e.label.y + EDGE_LABEL_H / 2 }]
-          : [],
+        e.label && inGroup(e.edge.from) && inGroup(e.edge.to) ? [labelBox(e.label)] : [],
       ),
     ]
     const x0 = Math.min(...boxes.map(b => b.x0)) - GROUP_PAD
     const y0 = Math.min(...boxes.map(b => b.y0)) - GROUP_PAD - GROUP_LABEL
     const x1 = Math.max(...boxes.map(b => b.x1)) + GROUP_PAD
     const y1 = Math.max(...boxes.map(b => b.y1)) + GROUP_PAD
-    const labelW = estimateTextWidth(grp.label, 12) + 20
-    groups.push({ group: grp, index, x: x0, y: y0, w: Math.max(x1 - x0, labelW), h: y1 - y0 })
+    // 不为放下标题把框撑宽：撑出去的部分超出 dagre 留的范围，会压到旁边的组外节点。标题太长就按框宽截断。
+    groups.push({ group: grp, index, x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
   })
 
   // 把所有内容挪进画布：左上留边距，上方留标题。
@@ -365,7 +368,7 @@ export function layoutFlow(spec: FlowSpec): FlowLayout {
     ...groups.map(gr => ({ x0: gr.x, y0: gr.y, x1: gr.x + gr.w, y1: gr.y + gr.h })),
     ...edges.flatMap(e => [
       ...e.points.map(p => ({ x0: p.x, y0: p.y, x1: p.x, y1: p.y })),
-      ...(e.label ? [{ x0: e.label.x - e.label.w / 2, y0: e.label.y - EDGE_LABEL_H / 2, x1: e.label.x + e.label.w / 2, y1: e.label.y + EDGE_LABEL_H / 2 }] : []),
+      ...(e.label ? [labelBox(e.label)] : []),
     ]),
   ]
   const minX = Math.min(...boxes.map(b => b.x0))
@@ -567,7 +570,7 @@ export function renderSequence(spec: SequenceSpec): string {
     const textCls = `t small${s.highlight ? ' b' : ''}`
     if (s.from === s.to) {
       body.push(
-        `<path class="${cls}" d="M${f1(a)} ${f1(y)}H${f1(a + 36)}V${f1(y + 18)}H${f1(a + 2)}" stroke-width="1.5"${dash} marker-end="${marker}"/>` +
+        `<path class="${cls}" d="M${f1(a)} ${f1(y)}H${f1(a + 36)}V${f1(y + 18)}H${f1(a + 2)}" stroke-width="${s.highlight ? 2.2 : 1.5}"${dash} marker-end="${marker}"/>` +
           `<text class="${textCls}" x="${f1(a + 44)}" y="${f1(y + 13)}">${escapeXml(fitText(label, 150, 13))}</text>`,
       )
       y += ROW + 14
