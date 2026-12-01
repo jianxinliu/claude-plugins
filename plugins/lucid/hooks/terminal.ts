@@ -6,7 +6,7 @@ import type { ChartSpec } from './chart'
 import { chartAlt, formatFull, parseChartSpec, renderChartSvg } from './chart'
 import { compareAlt, compareMarkdown, parseCompareSpec, renderCompareSvg } from './compare'
 import type { DiagramSpec } from './diagram'
-import { diagramAlt, parseDiagramSpec, renderDiagramSvg } from './diagram'
+import { diagramAlt, flatLabel, parseDiagramSpec, renderDiagramSvg } from './diagram'
 
 export type TerminalEnv = {
   termProgram?: string
@@ -89,11 +89,11 @@ export function diagramText(spec: DiagramSpec): string {
     })
     return [spec.title ? `**${spec.title}**` : undefined, ...lines].filter(Boolean).join('\n')
   }
-  const label = new Map(spec.nodes.map(n => [n.id, n.label]))
+  const label = new Map(spec.nodes.map(n => [n.id, flatLabel(n.label)]))
   const name = (id: string) => label.get(id) ?? id
-  const groups = spec.groups.map(g => `- ${g.label}：${spec.nodes.filter(n => n.group === g.id).map(n => n.label).join('、')}`)
+  const groups = spec.groups.map(g => `- ${g.label}：${spec.nodes.filter(n => n.group === g.id).map(n => flatLabel(n.label)).join('、')}`)
   const edges = spec.edges.map(e => `- ${name(e.from)} → ${name(e.to)}${e.label ? `（${e.label}）` : ''}${e.dashed ? '（虚线）' : ''}`)
-  const body = edges.length > 0 ? edges : spec.nodes.map(n => `- ${n.label}`)
+  const body = edges.length > 0 ? edges : spec.nodes.map(n => `- ${flatLabel(n.label)}`)
   return [
     spec.title ? `**${spec.title}**` : undefined,
     groups.length > 0 ? '分组：' : undefined,

@@ -65,9 +65,10 @@ Architecture or flow (`"type": "flow"`):
 {"type": "flow", "title": "瓶颈在库存服务", "direction": "TB", "groups": [{"id": "svc", "label": "服务层"}, {"id": "data", "label": "数据层"}], "nodes": [{"id": "user", "label": "用户", "kind": "user"}, {"id": "order", "label": "订单服务", "group": "svc"}, {"id": "stock", "label": "库存服务", "group": "svc"}, {"id": "db", "label": "MySQL", "kind": "db", "group": "data"}], "edges": [{"from": "user", "to": "order", "label": "HTTPS"}, {"from": "order", "to": "stock", "label": "扣库存"}, {"from": "stock", "to": "db"}], "highlight": ["order", "stock"]}
 ```
 
-- `nodes`: `{"id", "label", "kind"?, "group"?}`. `kind`: `box` (default), `db`, `queue`, `user`, `external` (dashed, outside your system).
+- `nodes`: `{"id", "label", "kind"?, "group"?}`. `label` may hold one `\n`: the second line is drawn smaller, for a short qualifier. `kind`: `box` (default), `db`, `queue`, `user`, `external` (dashed, outside your system).
 - `edges`: `{"from", "to", "label"?, "style"?: "dashed"}`. Dashed for async or optional paths. Label edges only where the meaning is not obvious.
 - `groups`: `{"id", "label"}` — layers or boundaries (接入层 / 服务层 / 数据层, VPC, team). A group's nodes are kept together.
+- Layout, edge routing and label placement are computed for you (dagre): give only what the diagram must say, never positions or sizes.
 - `direction`: `"TB"` (default, top to bottom) for layered architecture; `"LR"` for a pipeline or step-by-step process.
 - `highlight`: node ids the point is about; edges between two highlighted nodes are highlighted too (R3).
 - Keep it to about 7 nodes (working memory holds ~4 chunks; R5); split a bigger system into an overview and a zoom-in. Hard limit 40 nodes, 80 edges.
