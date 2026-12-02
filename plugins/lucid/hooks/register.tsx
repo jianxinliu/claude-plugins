@@ -511,8 +511,12 @@ export const register: Register = on => {
     const fitWidth = Math.max(200, e.props.bodyColumns * PX_PER_COLUMN - 16)
     const width = Math.round(fitWidth * v.scale)
     const height = Math.round((natural.height * width) / natural.width)
+    // 放大到上限被截断后，再按 1.5 倍缩小会跳过 1（4 → 2.67 → 1.78 → 1.19 → 0.79），接近 1 时归回「适应宽度」。
     const setScale = (next: number) =>
-      update($, viewer, cur => ({ ...cur, scale: Math.min(VIEWER_MAX, Math.max(VIEWER_MIN, next)) }))
+      update($, viewer, cur => {
+        const clamped = Math.min(VIEWER_MAX, Math.max(VIEWER_MIN, next))
+        return { ...cur, scale: Math.abs(clamped - 1) < 0.2 ? 1 : clamped }
+      })
     return (
       <Box flexDirection="column" width="100%">
         <Box flexDirection="row" gap={1} alignItems="center">

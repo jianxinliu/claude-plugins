@@ -40,14 +40,16 @@ argument-hint: "[规则关键词 | 文件]"
 set -uo pipefail
 trap 'echo "检查脚本出错，按未通过处理" >&2; exit 2' ERR
 cmd=$(jq -r '.tool_input.command // empty')
-# 只关心命中的命令，其余直接放行
-printf '%s' "$cmd" | grep -qE '(^|[;&| ])git +push' || exit 0
+# 只关心命中的命令，其余直接放行。git 和 push 之间允许全局选项（-C <目录>、-c <配置>、--no-pager），
+# git 前允许路径（/usr/bin/git）和环境变量赋值；git log --grep push 这类子命令参数不算。
+push_re='(^|[;&|(]|[[:space:]])([^[:space:]]*/)?git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+|[[:space:]]+--[^[:space:]]+)*[[:space:]]+push([[:space:]]|$)'
+printf '%s' "$cmd" | grep -qE "$push_re" || exit 0
 # …具体检查，不通过时：echo "原因和修法" >&2; exit 2
 exit 0
 ```
 
 - matcher 尽量窄（只匹配 `Bash`，能用 `if` 字段按权限规则语法再收窄更好，例如 `"Bash(git push *)"`），脚本开头再判断一次是不是关心的命令，其余立刻放行，避免拖慢每次调用。
-- 注意命令可能写成 `cd x && git push`、`FOO=1 git push`，脚本里的匹配要覆盖这些写法；deny 规则会分别检查每个子命令。
+- 注意命令可能写成 `cd x && git push`、`FOO=1 git push`、`git -C <worktree> push`（worktree 里的标准写法）、`/usr/bin/git push`，脚本里的匹配要覆盖这些写法，并在第 5 步逐一验证；deny 规则会分别检查每个子命令。
 - 拦下时的提示写清楚为什么拦、怎么改，模型才能自己修正。
 - 命中时不在提示里复述密钥内容，只给文件和行号。
 
@@ -63,8 +65,12 @@ exit 0
 用户确认、写入后，不做真的违规操作，而是把模拟输入喂给脚本：
 
 ```bash
-echo '{"tool_input":{"command":"git push origin main"}}' | ~/.claude/hooks/<脚本>; echo "退出码 $?"   # 违规样例应为 2
-echo '{"tool_input":{"command":"git status"}}' | ~/.claude/hooks/<脚本>; echo "退出码 $?"         # 正常样例应为 0
+for c in 'git push origin main' 'cd x && git push' 'git -C ../wt push origin x' '/usr/bin/git push' 'FOO=1 git push'; do
+  printf '{"tool_input":{"command":"%s"}}' "$c" | ~/.claude/hooks/<脚本> 2>/dev/null; echo "退出码 $?（应为 2）：$c"
+done
+for c in 'git status' 'git log --grep push' 'echo git pushed'; do
+  printf '{"tool_input":{"command":"%s"}}' "$c" | ~/.claude/hooks/<脚本> 2>/dev/null; echo "退出码 $?（应为 0）：$c"
+done
 ```
 
 再把脚本里依赖的命令故意弄错一次（例如临时改错 `jq` 的路径），确认脚本出错时也是 2，然后改回（改回后 `git diff` 或重新读一遍确认原样）。

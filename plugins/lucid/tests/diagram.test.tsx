@@ -342,7 +342,9 @@ test('parseDiagramSpec：自环超过两条、分组 parent 写错 / 绕圈 / �
   expect(
     parseError({ type: 'flow', groups: [{ id: 'a1' }, { id: 'a2', parent: 'a1' }, { id: 'a3', parent: 'a2' }, { id: 'a4', parent: 'a3' }], nodes }),
   ).toContain('嵌套超过 3 层')
-  expect(parseError({ type: 'flow', groups: [{ id: 'g' }, { id: 'g' }], nodes })).toContain('"g" 重复')
+  // 重复的分组 id 只认第一个，不报错（旧回复里有这样写的）
+  const dup = parse({ type: 'flow', groups: [{ id: 'g', label: '第一个' }, { id: 'g', label: '第二个' }], nodes: [{ id: 'a', group: 'g' }] }) as FlowSpec
+  expect(dup.groups).toEqual([{ id: 'g', label: '第一个', parent: undefined }])
 })
 
 // ---------- 部署图：嵌套分组 ----------
@@ -511,6 +513,11 @@ test('看大图：点按钮打开侧边面板，面板里按面板宽度画同�
   await pane.press({ key: 'in' })
   // 最多放大到 4 倍
   expect(await svgWidth()).toBe(fit * 4)
+  // 从上限一路缩小，经过 1 附近时归回「适应宽度」
+  await pane.press({ key: 'out' })
+  await pane.press({ key: 'out' })
+  await pane.press({ key: 'out' })
+  expect((await pane.find({ type: 'Svg' }))?.props.width).toBeUndefined()
   await pane.press({ key: 'fit' })
   await pane.press({ key: 'out' })
   expect(await svgWidth()).toBe(Math.round(fit / 1.5))
@@ -520,8 +527,17 @@ test('看大图：点按钮打开侧边面板，面板里按面板宽度画同�
 
 test('看大图：还没选图时面板给出提示；终端里不画图', async ($, on) => {
   engineDrawsText(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
   const desktop = await $.ui.mount({ ...VIEWER_PANE, surface: 'desktop' })
   expect(await desktop.find({ type: 'Svg' })).toBeUndefined()
   expect((await desktop.find({ type: 'Text', text: /看大图/ }))?.text).toContain('点「看大图」')
   await desktop.unmount()
+  // 先在桌面端选一张图，再在终端里看面板：只给文字提示，不画 Svg
+  const msg = await $.ui.mount({ ...MSG, surface: 'desktop', viewport: { columns: 120, rows: 60 }, props: { text: fence(ARCH), isFirstOfReply: true } })
+  await msg.press({ key: 'view0' })
+  await msg.unmount()
+  const terminal = await $.ui.mount({ ...VIEWER_PANE, surface: 'terminal' })
+  expect(await terminal.find({ type: 'Svg' })).toBeUndefined()
+  expect((await terminal.find({ type: 'Text', text: /终端/ }))?.text).toContain('终端里画不了图')
+  await terminal.unmount()
 })

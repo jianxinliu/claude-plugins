@@ -36,10 +36,10 @@ argument-hint: "[文件或函数]"
 
 ```bash
 grep -rn 'MUT[0-9]' .   # 应当没有输出
-git diff                # 相对 WIP 提交应当为空
+git diff HEAD -- <本次改动的文件>   # 相对 WIP 提交应当为空；工作区里别的无关改动不算
 ```
 
-- 确认干净后 `git reset --soft HEAD~1` 撤掉 WIP 提交。
+- 确认干净后 `git reset HEAD~1` 撤掉 WIP 提交（不加 `--soft`：文件回到变异前「已修改、未暂存」的状态，免得之后一次 `git commit` 意外带上）。
 
 ## 5. 汇报
 

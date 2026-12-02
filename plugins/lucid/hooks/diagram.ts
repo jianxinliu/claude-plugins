@@ -96,7 +96,8 @@ function parseFlow(v: Obj): DiagramParse {
     for (const [i, g] of v.groups.entries()) {
       const id = isObj(g) ? str(g.id) : undefined
       if (!isObj(g) || id === undefined) return { ok: false, error: `groups[${i}] 应是 {id, label, parent?}` }
-      if (groups.some(x => x.id === id)) return { ok: false, error: `groups[${i}].id "${id}" 重复` }
+      // 重复的 id 只认第一个：0.9.0 及以前容忍重复，旧回复里这样写的图升级后要照样画得出来。
+      if (groups.some(x => x.id === id)) continue
       groups.push({ id, label: str(g.label) ?? id, parent: str(g.parent) })
     }
   }

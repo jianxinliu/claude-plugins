@@ -31,18 +31,27 @@ if <检查命令>; then git commit -F <提交信息文件>; fi
 
 - 基线核对：`git merge-base --is-ancestor origin/main HEAD`，不成立先 `git rebase origin/main`，再跑一次检查。要压提交时只对准真正的基线压。
 - 新增的测试数据目录在干净检出上也要能过：`git status --short --ignored` 里不能有该提交却被忽略的文件。
-- 密钥扫描只看新增的行，并且扫描必须能挡住推送（扫描命令本身出错也算不通过）：
+- 密钥扫描只看新增的行，并且扫描必须能挡住推送（扫描命令本身出错也算不通过）。规则只认密钥的样子（私钥头、`AKIA…`、`sk-…`、`ghp_…`，或「键 = 带引号的长值」），不认 `token`、`password` 这种普通词，免得说明文字误挡推送。**只输出命中行数，不打印行内容**，避免把密钥原文带进会话记录：
 
 ```bash
-if git diff origin/main...HEAD | grep '^+' | grep -v '^+++' > /tmp/added.txt \
-   && ! grep -nE '(api[_-]?key|secret|token|password|passwd|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,})' /tmp/added.txt; then
-  echo 扫描通过
+d=$(mktemp -d)
+cat > "$d/patterns.txt" <<'EOF'
+-----BEGIN [A-Z ]*PRIVATE KEY-----
+AKIA[0-9A-Z]{16}
+sk-[A-Za-z0-9_-]{20,}
+gh[pousr]_[A-Za-z0-9]{30,}
+xox[abp]-[A-Za-z0-9-]{10,}
+(password|passwd|secret|token|api[_-]?key)["']?[[:space:]]*[:=][[:space:]]*["'][^"' ]{8,}
+EOF
+if git diff origin/main...HEAD > "$d/scan.diff"; then
+  hits=$(grep '^+' "$d/scan.diff" | grep -v '^+++' | grep -cEf "$d/patterns.txt")
+  if [ "$hits" = 0 ]; then echo 扫描通过; else echo "命中 $hits 行，停止"; fi
 else
-  echo 扫描未通过或出错，停止
+  echo 取 diff 出错，按未通过处理
 fi
 ```
 
-命中时只报文件和行号，不在输出里复述密钥内容。
+- 只有输出「扫描通过」才推送。命中时用 `git diff origin/main...HEAD --name-only` 逐个文件跑 `grep -cEf`，只报文件和命中数，再请用户自己打开看，不在输出里复述密钥内容。
 
 这类「一条例外都不许有」的检查，长期来看更适合做成 hook 或 git 的 pre-push 钩子，由工具强制执行；项目里还没有时，提一句建议，不擅自修改配置。
 
