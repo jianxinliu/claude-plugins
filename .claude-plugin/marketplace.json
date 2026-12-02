@@ -22,6 +22,11 @@
         "path": "mod/cc-im-bridge"
       },
       "description": "把会话接到本地 IM 中转（企微）：收 IM 消息进会话，回复发回 IM；中转服务在 cc-im-bridge 仓库"
+    },
+    {
+      "name": "flow",
+      "source": "./plugins/flow",
+      "description": "把工程和思维上的固定流程做成 /flow:* 命令：开工、完成核对、提交发布、清理、收尾接手、核出处、记教训、整理规则文件"
     }
   ]
 }

@@ -14,6 +14,12 @@ claude plugin validate .
 
 提交以这三项通过为前提。
 
+只有技能、没有 mod 的插件（如 flow）没有 `tsconfig.json`，也没有 hooks 模块，`tsc` 和 `claude plugin test` 都不适用（后者报「no hooks module to load」），只跑 `claude plugin validate`。
+
+- 插件技能的命令名固定是 `<插件名>:<技能名>`，`claude plugin validate plugins/<名字>` 的 Provides 里能看到（2026-12-02 flow 实测）。
+- 不安装就看组件清单和常驻 token 开销：`claude --plugin-dir plugins/<名字> plugin details <名字>`。flow 的 11 个技能都设了 `disable-model-invocation: true`，它估算的常驻开销约 200 token。
+- 本机 `claude -p` 报「Not logged in」（桌面端的登录不给命令行用），没法用无头模式试跑命令；要实测就安装后在桌面端新开会话。
+
 ## 已知约束（2026-11-26 实测）
 
 - **MCP 工具结果有输出上限**：`$.mcp.call` 和 `$.tool.call` 都受约束，直连并不能跳过。超限时只返回一段 `exceeds maximum allowed tokens` 提示，并把全文写进**调用方会话**的 `~/.claude/projects/<项目>/<会话>/tool-results/` 目录。插件定时调用时，每次刷新都会写一份。
