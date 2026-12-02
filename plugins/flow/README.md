@@ -7,6 +7,7 @@
 | 开工 | `/flow:preflight <任务>` | 同步、确认基线、开 worktree、读规则、查并行工作，三句话对齐，写好 Done when |
 | 开工 | `/flow:frame [问题]` | 先不答：列假设并核实、缺的信息、常见错误和事前验尸，只问一个关键问题 |
 | 开工 | `/flow:pickup [衔接文档]` | 读 `docs/handoff/`，核对和现状的差异，跑基线，复述后接着干 |
+| 开工 | `/flow:blueprint <范围> [视图]` | 用图对齐系统全貌：上下文、架构、数据流、时序、状态机、数据模型、部署、改动前后，节点和连线都从代码取证 |
 | 开工 | `/flow:plan [任务\|done]` | 多会话大任务的执行计划 `docs/plans/`：进度、意外发现、决策、假设、回顾 |
 | 进行中 | `/flow:checkpoint` | 中途对齐：按进度决定还能不能问（早期问目标、中期只问输入、过半只记假设），查偏题 |
 | 进行中 | `/flow:adr <标题>` | 架构决策记录 `docs/adr/`：背景、决定、方案、后果，推翻时标「已取代」不删 |
@@ -29,6 +30,7 @@
 | `docs/handoff/<日期>-<主题>.md` | `/flow:wrap` | `/flow:pickup`（最新一份没标「已接手」的） |
 | `docs/plans/<主题>.md`（+ 可选 `.features.json`） | `/flow:plan`，`/flow:checkpoint` 记假设，`/flow:wrap` 更新进度 | `/flow:pickup` |
 | `docs/adr/<编号>-<标题>.md` | `/flow:adr` | `/flow:pickup`、计划的决策记录 |
+| `docs/architecture/<主题>.md`（Mermaid） | `/flow:blueprint`（用户同意时） | 人、后续会话 |
 
 是否提交进仓库由各项目决定，命令写完会问。
 

@@ -53,6 +53,15 @@
 | plan | 功能清单用 JSON、每项带 `passes`，只许改这个字段，模型更不容易误改 | Anthropic，[Effective harnesses for long-running agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)，2025-11-26 | 高 |
 | plan | 去掉规划这一步，干活的 agent 会把范围做小 | Anthropic，[Harness design for long-running application development](https://www.anthropic.com/engineering/harness-design-long-running-apps)，2026-03-24 | 中（子 agent 转述，未亲自核原文） |
 
+## 第三批（0.3.0）
+
+| 命令 | 依据 | 出处 | 把握 |
+|---|---|---|---|
+| blueprint | 按读者要回答的问题分层画图：上下文 → 容器 → 组件，不同层次给不同的人看 | Simon Brown，[The C4 model](https://c4model.com/) | 高（经典方法，未核页面日期） |
+| blueprint | 图把信息按位置组织，找关系、发现缺口比读文字省力 | Larkin & Simon，Why a Diagram is (Sometimes) Worth Ten Thousand Words，Cognitive Science 1987 | 高（经典研究） |
+| blueprint | 一张图约 7 个节点，工作记忆约 4 个组块 | Cowan 2001；lucid 的 blocks 技能同一条规则 | 高 |
+| blueprint | 画完请对方校对，对方明确接受才算共同图景 | Clark & Brennan 1991 | 高 |
+
 ## 调研时考虑过、没做成独立命令的
 
 | 候选 | 去向 |

@@ -18,7 +18,7 @@ argument-hint: "<任务描述>"
 
 - 项目 CLAUDE.md、AGENTS.md（含子目录里的）、`.claude/skills/`、README。部署、发布、迁移这类有既定流程的事，以项目里写的流程为准。
 - `docs/handoff/` 里有没有相关的衔接文档。
-- 任务涉及的现有代码和测试，先读再写。
+- 任务涉及的现有代码和测试，先读再写。系统不熟、或改动跨多个模块时，先用 `/flow:blueprint` 画出相关部分和用户对齐。
 - 缺源码或资料时先自己找：按 `git remote -v` 在工作区里搜同源的克隆，没有就 clone 公开仓库读 `origin/main`。
 
 ## 3. 查并行工作
