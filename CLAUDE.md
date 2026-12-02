@@ -43,6 +43,7 @@ claude plugin validate .
 - Box 的 `width` 只接受整数或整数百分比（`"33%"`），`"33.33%"` 会让整棵树被拒；没有 `flexBasis`。可收缩的行要加 `minWidth={0}`，否则长文字会把右侧内容挤出面板。
 - `$.store` 在会话之间保留（类型文档写明），适合放上次的上下文读数这类数据；`$.state` 只属于当前会话。同时运行的几个会话之间，写入能不能马上被对方读到，还没实测。
 
+- **回复里的 Markdown 图片用不了 app 的原生看图**（2026-12-02 实测）：`![](file://…)` 完全不画（`/tmp` 和 `~/Library/Caches` 下都试过）；`https` 图片先显示「Show Image」占位，点了才加载，再点图片弹的是「Open external link」对话框，没有原生放大。插件的 `Svg` 也没有全屏属性，`$.ui.open` 只有侧栏、输入框上方、小组件三种位置，没有弹层。要放大看图只能放进侧栏面板（lucid「看大图」）。
 - **桌面端的 `Svg` 只给 `width` 会被默认限高约 190 像素**，宽图整体被压小；`width` 和 `height` 要一起给（lucid 实测，2026-11-27）。
 - **`prompt.compose`、`prompt.context` 钩子都会被内置的 `cc-plugin-sec-default` 跳过**（后者 2026-11-30 实测），mod 改不了系统提示，也往不了会话第一条消息里加上下文；要给每个会话加常驻上下文，用插件 `hooks/hooks.json` 里的 `SessionStart` 命令钩子（与 `modules` 并存，输出即附加上下文，lucid 0.5.0 实测可用；命令里的 `${CLAUDE_PLUGIN_ROOT}` 要加双引号）；要教模型格式，放进插件自带的技能（`skills/<名字>/SKILL.md`）。
 - **只有 `Button` 和 `Markdown` 里的链接能响应点击**，`Box` 不行。桌面端的 `plain` Button 画成无边框文字，可以把标题、提示、预览都放进去当整块可点区域。
