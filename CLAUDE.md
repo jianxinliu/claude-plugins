@@ -16,13 +16,13 @@ claude plugin validate .
 
 版本记录：lucid、session-board 沿用各自目录下的 `CHANGELOG.md`（按版本倒序，lucid 从 0.3 起一直这样记），不改成 `docs/releases/`；新插件（如 flow）按全局规则写 `plugins/<名字>/docs/releases/<版本>.md`。
 
-只有技能、没有 mod 的插件（如 flow）没有 `tsconfig.json`，也没有 hooks 模块，`tsc` 和 `claude plugin test` 都不适用（后者报「no hooks module to load」），只跑 `claude plugin validate`。
+只有技能、没有 mod 的插件（如 flow）没有 `tsconfig.json`，也没有 hooks 模块，`tsc` 和 `claude plugin test` 都不适用（后者报「no hooks module to load」），只跑 `claude plugin validate`。技能自带脚本的，再跑脚本的单元测试（flow：`python3 -B -I -m unittest discover -s plugins/flow/tests`，`-B` 免得生成 `__pycache__`）。
 
 - 插件技能的命令名固定是 `<插件名>:<技能名>`，`claude plugin validate plugins/<名字>` 的 Provides 里能看到（2026-12-02 flow 实测）。
 - 不安装就看组件清单和常驻 token 开销：`claude --plugin-dir plugins/<名字> plugin details <名字>`。设了 `disable-model-invocation: true` 的技能只在用户输入时运行，常驻开销小（flow 的 16 个技能约 320 token，以这条命令的输出为准）。
-- 本机 `claude -p` 报「Not logged in」（桌面端的登录不给命令行用），没法用无头模式试跑命令；要实测就安装后在桌面端新开会话。
+- 本机 `claude -p` 报「Not logged in」（桌面端的登录不给命令行用），没法用无头模式试跑命令；`claude plugin eval` 也一样跑不起来（2026-12-02 实测，评测和评分都报 Not logged in）。要实测就安装后在桌面端新开会话。
 
-## 已知约束（2026-11-26 实测）
+## 已知约束（各条注明实测日期，未注明的为 2026-11-26）
 
 - **MCP 工具结果有输出上限**：`$.mcp.call` 和 `$.tool.call` 都受约束，直连并不能跳过。超限时只返回一段 `exceeds maximum allowed tokens` 提示，并把全文写进**调用方会话**的 `~/.claude/projects/<项目>/<会话>/tool-results/` 目录。插件定时调用时，每次刷新都会写一份。
   - `ccd_session_mgmt.list_sessions` 每个会话约 480 字符，约 200 个就超限（实测 427 个、20 万字符时超限）。它没有分页参数，只能靠 `limit` 取最近一批。
@@ -35,7 +35,7 @@ claude plugin validate .
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
 - 终端的元素表里有 `Svg` 这个键，但不绘制任何东西：判断能不能画 SVG 要看 `e.surface !== 'terminal'`，不能用 `'Svg' in table`。
 - `mock.store(on)` 自己注册了 `store.get` / `store.set`，测试里再 `on('store.set')` 会报「registered twice」。要读回写入的内容，自己用这两个事件实现一个内存 store。
-- **插件在每个会话里各跑一份**：`$.state` 和模块变量都只属于本会话，切到另一个会话就是另一份从头开始的实例。要「全局」的数据就写进 `$.store`（session-board 用共享快照 + 刷新租约，只让一个会话调用会话服务）。快照里不要存因会话而异的字段（例如「当前会话」），读出来时再按本会话补上。
+- **插件在每个会话里各跑一份**：`$.state` 和模块变量都只属于本会话，切到另一个会话就是另一份从头开始的实例。要「全局」的数据就写进 `$.store`：它在会话之间保留（类型文档写明），适合放上次的上下文读数这类数据；session-board 用共享快照 + 刷新租约，只让一个会话调用会话服务。同时运行的几个会话之间，写入能不能马上被对方读到，还没实测。快照里不要存因会话而异的字段（例如「当前会话」），读出来时再按本会话补上。
 - **会话状态靠各会话自己上报**：会话服务不提供「正在执行 / 等授权」。插件听本会话的 `turn.start`、`turn.complete`、`prompt.submit`、`tool.check`（结果为 `ask`）、`tool.run`、`tool.call`（`AskUserQuestion`）、`ui.notify`，写进 `$.store`。`tool.check` 在权限模式放行之前触发，bypass 模式下也可能先看到 `ask`，所以要在 `tool.run` 时改回工作中。`AskUserQuestion` 本身也会经过 `tool.check`，要跳过。
 - 钩子里 `void` 出去的异步写入要接 `.catch`（写进 `$.ui.log(..., { to: 'debug' })`）：测试结束或模块卸载后写 store 会被拒，没接住就是「a rejection nothing handled」。测试工具的 `$.ui` 没有 `notify`，通知这一路没法在单元测试里触发。
 - **没有模态弹框，面板里也收不到右键**：`$.ui.ask` 只能提问；再 `$.ui.open` 一个面板会变成同一侧栏里的另一个标签页；`ContextMenu`（右键菜单）只对对话记录开放。要看详情就用按钮在行下方展开。
@@ -43,7 +43,6 @@ claude plugin validate .
 - 悬停浮出卡片（绝对定位 + `display="none"` + `hover={{ display: 'flex' }}`）在桌面端能显示，但 `backgroundColor="inverseText"` 不会变成不透明底色，卡片和下面的行叠在一起看不清（2026-11-26 实测）。主题色 `promptBorder` 做悬停底色太重。
 - **跳到任意会话**：app 的 `open_session_in` 只接受本会话和它启动的子会话。插件里用 `$.process.run(['open', link])` 打开 `list_sessions` 给的 `claude://claude.ai/epitaxy/<id>` 深链接，macOS 上实测可用。
 - Box 的 `width` 只接受整数或整数百分比（`"33%"`），`"33.33%"` 会让整棵树被拒；没有 `flexBasis`。可收缩的行要加 `minWidth={0}`，否则长文字会把右侧内容挤出面板。
-- `$.store` 在会话之间保留（类型文档写明），适合放上次的上下文读数这类数据；`$.state` 只属于当前会话。同时运行的几个会话之间，写入能不能马上被对方读到，还没实测。
 
 - **回复里的 Markdown 图片用不了 app 的原生看图**（2026-12-02 实测）：`![](file://…)` 完全不画（`/tmp` 和 `~/Library/Caches` 下都试过）；`https` 图片先显示「Show Image」占位，点了才加载，再点图片弹的是「Open external link」对话框，没有原生放大。插件的 `Svg` 也没有全屏属性，`$.ui.open` 只有侧栏、输入框上方、小组件三种位置，没有弹层。要放大看图只能放进侧栏面板（lucid「看大图」）。
 - **桌面端的 `Svg` 只给 `width` 会被默认限高约 190 像素**，宽图整体被压小；`width` 和 `height` 要一起给（lucid 实测，2026-11-27）。
