@@ -18,8 +18,10 @@ import re
 import sys
 import time
 
+# 「不对」前面不能是「对」（排除「对不对」这类问句）；「为什么不」只认催着先自己动手的说法
 HUMAN_PAT = re.compile(
-    r'又犯|又错|你又|怎么又|别再|不要再|纠正|我说过|说过了|不对|错了|搞错|你不会自己|为什么不|不是让你|没让你|谁让你|不是这样|应该先'
+    r'又犯|又错|你又|怎么又|别再|不要再|纠正|我说过|说过了|(?<!对)不对|错了|搞错|你不会自己|为什么不(先|自己)'
+    r'|不是让你|没让你|谁让你|不是这样|应该先'
 )
 PEER_PAT = re.compile(r'更正|纠正|说错|不对|错了|搞错|别再|不要再|被指出|指出|发现.{0,6}(问题|错)|违反')
 SELF_PAT = re.compile(r'更正|说错了|这是错的|说法不对|搞错了|我之前说.{0,20}(不对|错)|改正|被纠正')
@@ -32,10 +34,18 @@ STRIP_BLOCKS = re.compile(
 # 会话压缩后的续写摘要、开新会话时带过去的背景简报，都不是用户当时说的话
 NOT_SPOKEN = re.compile(r'^\s*(This session is being continued from a previous conversation|Background \(from the session)')
 PEER_BODY = re.compile(r'<cross-session-message\b[^>]*>(.*?)</cross-session-message>', re.S)
-SECRET = re.compile(
-    r'-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}'
-    r'|xox[abp]-[A-Za-z0-9-]{10,}|[A-Za-z0-9+/_-]{40,}'
-)
+# 按顺序替换：带口令的连接串只遮口令；「口令类的键 = 值」遮值；再遮常见的密钥形态；
+# 最后兜底遮 40 位以上、不含路径分隔符、也不是纯十六进制（提交号）的长串
+SECRET_RULES = [
+    (re.compile(r'([A-Za-z][A-Za-z0-9+.-]*://[^\s:/@]+:)[^\s@]+@'), r'\1<略>@'),
+    (re.compile(r'(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)(["\']?\s*[:=]\s*["\']?)[^\s"\',;]+'),
+     r'\1\2<略>'),
+    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}'
+                r'|xox[abp]-[A-Za-z0-9-]{10,}'), '<略>'),
+    (re.compile(r'(?<![A-Za-z0-9+_-])(?![0-9a-f]{40,}(?![A-Za-z0-9+_-]))[A-Za-z0-9+_-]{40,}'), '<略>'),
+]
+# 片段从命中处往前留这么多字，让人看到纠正前面的上下文
+LEAD_CHARS = 40
 
 
 def texts_of(content):
@@ -48,9 +58,21 @@ def texts_of(content):
     return out
 
 
-def clean(text, max_chars):
-    text = SECRET.sub('<略>', text)
-    return re.sub(r'\s+', ' ', text).strip()[:max_chars]
+def mask(text):
+    for pat, repl in SECRET_RULES:
+        text = pat.sub(repl, text)
+    return text
+
+
+def snippet(text, match_start, max_chars):
+    """先在整段原文上遮挡，再从命中处往前 LEAD_CHARS 字开始截取：
+    先截后遮会把密钥切成半截，半截不再像密钥，就漏遮了。"""
+    masked = mask(text[:match_start]), mask(text[match_start:])
+    head, tail = masked
+    start = max(0, len(head) - LEAD_CHARS)
+    out = head[start:] + tail
+    out = re.sub(r'\s+', ' ', out).strip()[:max_chars]
+    return ('…' + out) if start > 0 else out
 
 
 def scan_file(path, since, max_chars):
@@ -81,19 +103,21 @@ def scan_file(path, since, max_chars):
             if kind_type == 'user' and is_human:
                 for t in texts_of(content):
                     body = STRIP_BLOCKS.sub('', t)
-                    if body.strip() and not NOT_SPOKEN.search(body) and HUMAN_PAT.search(body):
-                        yield ('human', ts[:16], proj, session, '', clean(body, max_chars))
+                    m = HUMAN_PAT.search(body) if body.strip() and not NOT_SPOKEN.search(body) else None
+                    if m:
+                        yield ('human', ts[:16], proj, session, '', snippet(body, m.start(), max_chars))
             elif kind_type == 'user' and origin.get('kind') == 'peer':
                 for t in texts_of(content):
-                    for body in PEER_BODY.findall(t) or [t]:
-                        if PEER_PAT.search(body):
-                            yield ('peer', ts[:16], proj, session, str(origin.get('from', ''))[:14], clean(body, max_chars))
+                    # 有消息标签就只看标签里的正文；没有就退回整段，但同样先剥掉系统注入的块
+                    for body in PEER_BODY.findall(t) or [STRIP_BLOCKS.sub('', t)]:
+                        m = PEER_PAT.search(body)
+                        if m:
+                            yield ('peer', ts[:16], proj, session, str(origin.get('from', ''))[:14], snippet(body, m.start(), max_chars))
             elif kind_type == 'assistant':
                 for t in texts_of(content):
                     m = SELF_PAT.search(t)
                     if m:
-                        start = max(0, m.start() - 40)
-                        yield ('self', ts[:16], proj, session, '', clean(t[start:], max_chars))
+                        yield ('self', ts[:16], proj, session, '', snippet(t, m.start(), max_chars))
 
 
 def main(argv=None):

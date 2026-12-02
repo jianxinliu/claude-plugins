@@ -88,6 +88,49 @@ class ScanSignalsTest(unittest.TestCase):
         self.assertIn('<略>', rows[0][5])
         self.assertNotIn('sk-abcdef', rows[0][5])
 
+    def test_连接串里的口令和口令类的键值都遮住(self):
+        rows, _ = self.run_scan([
+            rec('user', '不对，库是 postgres://app:hunter2Pass@db.internal:5432/x', {'kind': 'human'}),
+            rec('user', '错了，password=s3cr3t-value 这个', {'kind': 'human'}),
+        ])
+        text = ' '.join(r[5] for r in rows)
+        self.assertNotIn('hunter2Pass', text)
+        self.assertNotIn('s3cr3t-value', text)
+        self.assertIn('postgres://app:<略>@db.internal', text)
+        self.assertIn('password=<略>', text)
+
+    def test_长路径和提交号不当成密钥(self):
+        commit = '1480b1c2f3e4d5a6b7c8d9e0f1a2b3c4d5e6f7a8'
+        path = '/Users/me/workspace/claude-desktop-plugins-dream/plugins/flow/README.md'
+        rows, _ = self.run_scan([rec('user', f'不对，你改的是 {path}，提交 {commit}', {'kind': 'human'})])
+        self.assertIn(path, rows[0][5])
+        self.assertIn(commit, rows[0][5])
+
+    def test_片段从命中处附近开始_截在长密钥中间也不漏遮(self):
+        fake_key = 'sk-' + 'Q' * 30
+        long_text = '背景说明。' * 60 + fake_key + ' 前面我说错了，更正为 63 份'
+        rows, _ = self.run_scan([rec('assistant', [{'type': 'text', 'text': long_text}])])
+        snippet = rows[0][5]
+        self.assertTrue(snippet.startswith('…'))
+        self.assertIn('说错了', snippet)
+        self.assertNotIn('QQQQ', snippet)
+        peer = '任务说明：' + '这一段是交代背景。' * 40 + '另外，上次说的 88 份是错的，更正为 63 份。'
+        rows, _ = self.run_scan([rec('user', f'<cross-session-message from="local_x">{peer}</cross-session-message>', {'kind': 'peer', 'from': 'local_x'})])
+        self.assertIn('更正为 63 份', rows[0][5])
+
+    def test_对不对和普通的为什么不不算纠正(self):
+        rows, _ = self.run_scan([
+            rec('user', '这样划分对不对？', {'kind': 'human'}),
+            rec('user', '为什么不用缓存？', {'kind': 'human'}),
+            rec('user', '你为什么不先查一下仓库', {'kind': 'human'}),
+        ])
+        self.assertEqual([r[5] for r in rows], ['你为什么不先查一下仓库'])
+
+    def test_别的会话的消息没有标签时也先剥掉系统提醒(self):
+        text = '<system-reminder>审查已指出三处问题</system-reminder>请继续推进'
+        rows, _ = self.run_scan([rec('user', text, {'kind': 'peer', 'from': 'local_y'})])
+        self.assertEqual(rows, [])
+
     def test_子agent的记录和过期的记录都跳过(self):
         rows, _ = self.run_scan([
             rec('user', '不对', {'kind': 'human'}, isSidechain=True),
@@ -125,6 +168,21 @@ class CheckPreservedTest(unittest.TestCase):
         code, out = self.run_check('2026-10-09 写成 `make check; git commit`', '提交以检查通过为条件', '- 写成 `make check; git commit`')
         self.assertEqual(code, 0)
         self.assertIn('档案\tmake check; git commit', out)
+
+    def test_短片段要带反引号出现才算保留(self):
+        code, out = self.run_check('用 `git -C <worktree> push` 推送', '用 `-C` 指定目录，别依赖 cd：`git -C`')
+        self.assertEqual(code, 1)
+        self.assertIn('丢失\tgit -C <worktree> push', out)
+
+    def test_只以普通文字出现的单独列出_不算丢失(self):
+        code, out = self.run_check('用 `git stash` 保存', '先 git stash 再做变异')
+        self.assertEqual(code, 0)
+        self.assertIn('文字\tgit stash', out)
+
+    def test_带中文标点的短代码片段照样核对(self):
+        code, out = self.run_check('提示用 `toast(已保存：路径)`', '只剩说明')
+        self.assertEqual(code, 1)
+        self.assertIn('丢失\ttoast(已保存：路径)', out)
 
     def test_反引号配错截出的半句正文不算代码片段(self):
         old = '用 `cd` 一失败，分号后的命令就落到当前检出上。动手前先 `ls -d`'
