@@ -27,6 +27,7 @@ claude plugin validate .
   - **没超限也会写文件**（session-board 实测，2026-11-28）：结果超过约 3.2 万～5.3 万字符，引擎照样返回全文，但同时把全文另存进调用方会话的 `tool-results` 目录。含已归档的 100 个会话约 5.3 万字符（每个约 530 字符），每分钟一份，两天全机 4860 份。定时调用的工具要把每次结果压在 3 万字符以内：只取最近一批合并进缓存，其余用 `get_session` 这类小结果的工具轮流核对。
 - **搬走或删掉开发中的 mod 目录，并不会卸载已加载的模块**，它的 `$.clock.every` 定时器会继续跑。要停掉它，在原路径放一个同名、`register` 为空的空壳，让引擎重新加载一次。
 - **已安装插件跑的是安装时复制的缓存，不是仓库目录**（2026-11-26 实测）：`claude plugin list` 显示「Read from: 仓库目录」，但 `~/.claude/plugins/installed_plugins.json` 里记着安装时的版本和 `installPath`（`~/.claude/plugins/cache/<marketplace>/<插件>/<版本>/`）。改了 `plugin.json` 的版本号后，记录还是旧版本，会话照样加载旧缓存，`/reload-plugins` 也没用。**每次发版（改版本号）之后执行 `claude plugin update <插件>@claude-desktop-plugins --scope user`**，然后**重启会话进程**：`/reload-plugins` 不会切到新的缓存目录（2026-11-26 实测，reload 后进程仍记在旧版本的 `.in_use` 下）。桌面端要退出再打开 app。哪些进程在用哪份缓存，看缓存目录下的 `.in_use/<pid>`。
+- **加载插件时还会去 marketplace 目录核对清单**（2026-12-02 flow 实测）：代码跑的是缓存，但 marketplace 指向的目录（本仓库主检出）里的 `marketplace.json` 必须有这个插件，否则 `claude plugin list` 显示 `failed to load: Plugin … not found in marketplace`。新插件还在功能分支上时，只把主检出临时切过去安装不够；切回 main 后照样加载失败，要让主检出的 main 也包含它（本地 `merge --ff-only`，合 PR 后再 `reset --hard origin/main` 对齐）。
 - **`$.store` 按插件来源分开存**：文件在 `~/.claude/plugins/store/<插件>_<来源>-<哈希>.json`。开发版（dev-mods，来源 `inline`）和正式安装版各有一份，互相看不到。要验证某个版本是否真的在跑，看它的存储文件里有没有新版才写的键。
 - 测试里 `$.ui.mount` 之间会保留 `$.state`（同一个 `test` 内），按「当前是否已展开」决定要不要点开关，别默认它是初始状态。
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
