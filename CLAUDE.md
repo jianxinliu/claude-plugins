@@ -14,6 +14,14 @@ claude plugin validate .
 
 提交以这三项通过为前提。
 
+版本记录：lucid、session-board 沿用各自目录下的 `CHANGELOG.md`（按版本倒序，lucid 从 0.3 起一直这样记），不改成 `docs/releases/`；新插件（如 flow）按全局规则写 `plugins/<名字>/docs/releases/<版本>.md`。
+
+只有技能、没有 mod 的插件（如 flow）没有 `tsconfig.json`，也没有 hooks 模块，`tsc` 和 `claude plugin test` 都不适用（后者报「no hooks module to load」），只跑 `claude plugin validate`。
+
+- 插件技能的命令名固定是 `<插件名>:<技能名>`，`claude plugin validate plugins/<名字>` 的 Provides 里能看到（2026-12-02 flow 实测）。
+- 不安装就看组件清单和常驻 token 开销：`claude --plugin-dir plugins/<名字> plugin details <名字>`。设了 `disable-model-invocation: true` 的技能只在用户输入时运行，常驻开销小（flow 的 16 个技能约 320 token，以这条命令的输出为准）。
+- 本机 `claude -p` 报「Not logged in」（桌面端的登录不给命令行用），没法用无头模式试跑命令；要实测就安装后在桌面端新开会话。
+
 ## 已知约束（2026-11-26 实测）
 
 - **MCP 工具结果有输出上限**：`$.mcp.call` 和 `$.tool.call` 都受约束，直连并不能跳过。超限时只返回一段 `exceeds maximum allowed tokens` 提示，并把全文写进**调用方会话**的 `~/.claude/projects/<项目>/<会话>/tool-results/` 目录。插件定时调用时，每次刷新都会写一份。
@@ -21,6 +29,7 @@ claude plugin validate .
   - **没超限也会写文件**（session-board 实测，2026-11-28）：结果超过约 3.2 万～5.3 万字符，引擎照样返回全文，但同时把全文另存进调用方会话的 `tool-results` 目录。含已归档的 100 个会话约 5.3 万字符（每个约 530 字符），每分钟一份，两天全机 4860 份。定时调用的工具要把每次结果压在 3 万字符以内：只取最近一批合并进缓存，其余用 `get_session` 这类小结果的工具轮流核对。
 - **搬走或删掉开发中的 mod 目录，并不会卸载已加载的模块**，它的 `$.clock.every` 定时器会继续跑。要停掉它，在原路径放一个同名、`register` 为空的空壳，让引擎重新加载一次。
 - **已安装插件跑的是安装时复制的缓存，不是仓库目录**（2026-11-26 实测）：`claude plugin list` 显示「Read from: 仓库目录」，但 `~/.claude/plugins/installed_plugins.json` 里记着安装时的版本和 `installPath`（`~/.claude/plugins/cache/<marketplace>/<插件>/<版本>/`）。改了 `plugin.json` 的版本号后，记录还是旧版本，会话照样加载旧缓存，`/reload-plugins` 也没用。**每次发版（改版本号）之后执行 `claude plugin update <插件>@claude-desktop-plugins --scope user`**，然后**重启会话进程**：`/reload-plugins` 不会切到新的缓存目录（2026-11-26 实测，reload 后进程仍记在旧版本的 `.in_use` 下）。桌面端要退出再打开 app。哪些进程在用哪份缓存，看缓存目录下的 `.in_use/<pid>`。
+- **加载插件时还会去 marketplace 目录核对清单**（2026-12-02 flow 实测）：代码跑的是缓存，但 marketplace 指向的目录（本仓库主检出）里的 `marketplace.json` 必须有这个插件，否则 `claude plugin list` 显示 `failed to load: Plugin … not found in marketplace`。新插件还在功能分支上时，只把主检出临时切过去安装不够；切回 main 后照样加载失败，要让主检出的 main 也包含它（本地 `merge --ff-only`，合 PR 后再 `reset --hard origin/main` 对齐）。
 - **`$.store` 按插件来源分开存**：文件在 `~/.claude/plugins/store/<插件>_<来源>-<哈希>.json`。开发版（dev-mods，来源 `inline`）和正式安装版各有一份，互相看不到。要验证某个版本是否真的在跑，看它的存储文件里有没有新版才写的键。
 - 测试里 `$.ui.mount` 之间会保留 `$.state`（同一个 `test` 内），按「当前是否已展开」决定要不要点开关，别默认它是初始状态。
 - 测试里 `Progress` 会被展开成 `Text`，按文字断言；`tool.call` 的输入里会带引擎加的 `tool_use_id`。
@@ -36,6 +45,7 @@ claude plugin validate .
 - Box 的 `width` 只接受整数或整数百分比（`"33%"`），`"33.33%"` 会让整棵树被拒；没有 `flexBasis`。可收缩的行要加 `minWidth={0}`，否则长文字会把右侧内容挤出面板。
 - `$.store` 在会话之间保留（类型文档写明），适合放上次的上下文读数这类数据；`$.state` 只属于当前会话。同时运行的几个会话之间，写入能不能马上被对方读到，还没实测。
 
+- **回复里的 Markdown 图片用不了 app 的原生看图**（2026-12-02 实测）：`![](file://…)` 完全不画（`/tmp` 和 `~/Library/Caches` 下都试过）；`https` 图片先显示「Show Image」占位，点了才加载，再点图片弹的是「Open external link」对话框，没有原生放大。插件的 `Svg` 也没有全屏属性，`$.ui.open` 只有侧栏、输入框上方、小组件三种位置，没有弹层。要放大看图只能放进侧栏面板（lucid「看大图」）。
 - **桌面端的 `Svg` 只给 `width` 会被默认限高约 190 像素**，宽图整体被压小；`width` 和 `height` 要一起给（lucid 实测，2026-11-27）。
 - **`prompt.compose`、`prompt.context` 钩子都会被内置的 `cc-plugin-sec-default` 跳过**（后者 2026-11-30 实测），mod 改不了系统提示，也往不了会话第一条消息里加上下文；要给每个会话加常驻上下文，用插件 `hooks/hooks.json` 里的 `SessionStart` 命令钩子（与 `modules` 并存，输出即附加上下文，lucid 0.5.0 实测可用；命令里的 `${CLAUDE_PLUGIN_ROOT}` 要加双引号）；要教模型格式，放进插件自带的技能（`skills/<名字>/SKILL.md`）。
 - **只有 `Button` 和 `Markdown` 里的链接能响应点击**，`Box` 不行。桌面端的 `plain` Button 画成无边框文字，可以把标题、提示、预览都放进去当整块可点区域。

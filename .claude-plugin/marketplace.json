@@ -12,7 +12,7 @@
     {
       "name": "lucid",
       "source": "./plugins/lucid",
-      "description": "让 AI 回复一眼读懂：高亮框、折叠卡、图表、架构/流程/时序图、对比表、步骤清单"
+      "description": "让 AI 回复一眼读懂：高亮框、折叠卡、图表、架构/流程/状态机/部署/时序/实体关系图、对比表、步骤清单"
     },
     {
       "name": "cc-im-bridge",
@@ -22,6 +22,11 @@
         "path": "mod/cc-im-bridge"
       },
       "description": "把会话接到本地 IM 中转（企微）：收 IM 消息进会话，回复发回 IM；中转服务在 cc-im-bridge 仓库"
+    },
+    {
+      "name": "flow",
+      "source": "./plugins/flow",
+      "description": "把工程和思维上的固定流程做成 /flow:* 命令：开工、系统蓝图、中途对齐、执行计划、架构决策、完成核对、提交发布、清理、收尾接手、核出处、记教训、规则强制执行、整理规则文件"
     }
   ]
 }

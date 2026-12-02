@@ -1,7 +1,8 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
-import { diagramAlt, layoutFlow, parseDiagramSpec, renderDiagramSvg } from '../hooks/diagram'
-import type { DiagramSpec, FlowSpec } from '../hooks/diagram'
+import { diagramAlt, layoutEr, layoutFlow, parseDiagramSpec, renderDiagramSvg } from '../hooks/diagram'
+import type { DiagramSpec, ErSpec, FlowSpec } from '../hooks/diagram'
+import { diagramText } from '../hooks/terminal'
 
 const fence = (body: unknown) => '```diagram\n' + JSON.stringify(body) + '\n```'
 
@@ -61,7 +62,7 @@ const SEQ = {
 }
 
 test('parseDiagramSpec：引用不存在的节点、分组、参与者都给出具体位置', () => {
-  expect(parseError({ type: 'tree' })).toContain('"flow" 或 "sequence"')
+  expect(parseError({ type: 'tree' })).toContain('"flow"、"sequence" 或 "er"')
   expect(parseError({ type: 'flow', nodes: [] })).toContain('nodes 应是非空数组')
   expect(parseError({ type: 'flow', nodes: [{ id: 'a' }, { id: 'a' }] })).toContain('"a" 重复')
   expect(parseError({ type: 'flow', nodes: [{ id: 'a', kind: 'cloud' }] })).toContain('nodes[0].kind')
@@ -246,4 +247,297 @@ test('diagram 写错时保留原代码块并说明原因', async ($, on) => {
   expect(await ui.find({ type: 'Svg' })).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /图示未渲染/ }))?.text).toContain('edges[0].to "zz"')
   await ui.unmount()
+})
+
+// ---------- 状态机：start / end 节点、自环 ----------
+
+const STATE = {
+  type: 'flow',
+  direction: 'LR',
+  nodes: [
+    { id: 's', label: '开始', kind: 'start' },
+    { id: 'c', label: '待支付' },
+    { id: 'p', label: '已支付' },
+    { id: 'e', label: '结束', kind: 'end' },
+  ],
+  edges: [
+    { from: 's', to: 'c', label: '下单' },
+    { from: 'c', to: 'p', label: '支付成功' },
+    { from: 'c', to: 'c', label: '支付失败 [次数<3]' },
+    { from: 'p', to: 'p', label: '对账' },
+    { from: 'p', to: 'p', label: '补发通知' },
+    { from: 'p', to: 'e' },
+  ],
+  highlight: ['p'],
+}
+
+const near = (a: number, b: number) => Math.abs(a - b) < 1.5
+const onRectBorder = (n: Box, pt: { x: number; y: number }) =>
+  ((near(pt.x, n.x) || near(pt.x, n.x + n.w)) && pt.y >= n.y - 1 && pt.y <= n.y + n.h + 1) ||
+  ((near(pt.y, n.y) || near(pt.y, n.y + n.h)) && pt.x >= n.x - 1 && pt.x <= n.x + n.w + 1)
+
+test('状态机：start / end 画成圆，替代说明叫状态图，文字版保留它们的名字', () => {
+  const spec = parse(STATE)
+  const svg = renderDiagramSvg(spec)
+  expect(svg.match(/<circle class="dot"/g)?.length).toBe(2)
+  expect(svg).not.toContain('>开始</text>')
+  expect(diagramAlt(spec)).toContain('状态图')
+  expect(diagramText(spec)).toContain('开始 → 待支付（下单）')
+})
+
+test('状态机 LR：自环画在节点上下两侧，标签不压任何节点，其他连线端点落在节点真实的边上', () => {
+  const layout = layoutFlow(parse(STATE) as FlowSpec)
+  const nodes = [...layout.nodes.values()]
+  for (const p of nodes) for (const q of nodes) if (p !== q) expect(overlaps(p, q)).toBe(false)
+  const c = layout.nodes.get('c')
+  const p = layout.nodes.get('p')
+  if (!c || !p) throw new Error('缺节点')
+  const loops = layout.edges.filter(e => e.edge.from === e.edge.to)
+  expect(loops).toHaveLength(3)
+  const [cLoop, pTop, pBottom] = loops
+  // c 的唯一一条环在上方；p 的两条一上一下
+  expect(cLoop?.points.every(pt => pt.y <= c.y + 0.5)).toBe(true)
+  expect(pTop?.points.every(pt => pt.y <= p.y + 0.5)).toBe(true)
+  expect(pBottom?.points.every(pt => pt.y >= p.y + p.h - 0.5)).toBe(true)
+  for (const e of loops) {
+    const owner = layout.nodes.get(e.edge.from) as Box
+    expect(onRectBorder(owner, e.points[0]!)).toBe(true)
+    expect(onRectBorder(owner, e.points[e.points.length - 1]!)).toBe(true)
+    if (!e.label) throw new Error('缺标签')
+    const box = { x: e.label.x - e.label.w / 2, y: e.label.y - 10, w: e.label.w, h: 20 }
+    for (const n of nodes) expect(overlaps(box, n)).toBe(false)
+  }
+  for (const e of layout.edges) {
+    if (e.edge.from === e.edge.to) continue
+    for (const [id, pt] of [[e.edge.from, e.points[0]], [e.edge.to, e.points[e.points.length - 1]]] as const) {
+      const n = layout.nodes.get(id)
+      if (!n || !pt) throw new Error('缺节点或折点')
+      if (n.node.kind === 'start' || n.node.kind === 'end') {
+        expect(near(Math.hypot(pt.x - (n.x + n.w / 2), pt.y - (n.y + n.h / 2)), n.w / 2)).toBe(true)
+      } else {
+        expect(onRectBorder(n, pt)).toBe(true)
+      }
+    }
+  }
+  for (const n of nodes) expect(n.x >= 0 && n.y >= 0 && n.x + n.w <= layout.width && n.y + n.h <= layout.height).toBe(true)
+})
+
+test('状态机 TB：自环画在节点左右，标签在环外侧', () => {
+  const layout = layoutFlow(
+    parse({ type: 'flow', nodes: [{ id: 'a', label: '连接中' }, { id: 'b', label: '已连接' }], edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'b', label: '心跳' }] }) as FlowSpec,
+  )
+  const b = layout.nodes.get('b')
+  const loop = layout.edges.find(e => e.edge.from === 'b' && e.edge.to === 'b')
+  if (!b || !loop?.label) throw new Error('缺节点或环')
+  expect(loop.points.every(pt => pt.x <= b.x + 0.5)).toBe(true)
+  expect(loop.label.x + loop.label.w / 2 <= b.x).toBe(true)
+})
+
+test('parseDiagramSpec：自环超过两条、分组 parent 写错 / 绕圈 / 过深时报错', () => {
+  const nodes = [{ id: 'a' }]
+  const loop = { from: 'a', to: 'a' }
+  expect(parseError({ type: 'flow', nodes, edges: [loop, loop, loop] })).toContain('最多 2 条')
+  expect(parseError({ type: 'flow', groups: [{ id: 'g', parent: 'zz' }], nodes })).toContain('groups[0].parent "zz" 不在 groups 里')
+  expect(parseError({ type: 'flow', groups: [{ id: 'g', parent: 'h' }, { id: 'h', parent: 'g' }], nodes })).toContain('绕回了自己')
+  expect(
+    parseError({ type: 'flow', groups: [{ id: 'a1' }, { id: 'a2', parent: 'a1' }, { id: 'a3', parent: 'a2' }, { id: 'a4', parent: 'a3' }], nodes }),
+  ).toContain('嵌套超过 3 层')
+  // 重复的分组 id 只认第一个，不报错（旧回复里有这样写的）
+  const dup = parse({ type: 'flow', groups: [{ id: 'g', label: '第一个' }, { id: 'g', label: '第二个' }], nodes: [{ id: 'a', group: 'g' }] }) as FlowSpec
+  expect(dup.groups).toEqual([{ id: 'g', label: '第一个', parent: undefined }])
+})
+
+// ---------- 部署图：嵌套分组 ----------
+
+const DEPLOY = {
+  type: 'flow',
+  groups: [
+    { id: 'vpc', label: 'VPC' },
+    { id: 'h1', label: '主机 app-1', parent: 'vpc' },
+    { id: 'h2', label: '主机 db-1', parent: 'vpc' },
+    { id: 'pod', label: '容器组', parent: 'h1' },
+    { id: 'empty', label: '没有节点的分组' },
+  ],
+  nodes: [
+    { id: 'u', label: '用户', kind: 'user' },
+    { id: 'gw', label: 'nginx', group: 'h1' },
+    { id: 'api', label: 'api', group: 'pod' },
+    { id: 'worker', label: 'worker', group: 'pod' },
+    { id: 'db', label: 'PostgreSQL', kind: 'db', group: 'h2' },
+    { id: 's3', label: '对象存储', kind: 'external' },
+  ],
+  edges: [
+    { from: 'u', to: 'gw', label: 'HTTPS' },
+    { from: 'gw', to: 'api' },
+    { from: 'api', to: 'db', label: 'TCP 5432' },
+    { from: 'worker', to: 'db' },
+    { from: 'worker', to: 's3', style: 'dashed' },
+  ],
+}
+
+for (const direction of ['TB', 'LR'] as const) {
+  test(`部署图 ${direction}：子分组的框在父分组里，节点在自己的各层分组里，组外节点不压任何组框`, () => {
+    const spec = parse({ ...DEPLOY, direction }) as FlowSpec
+    const layout = layoutFlow(spec)
+    const box = new Map(layout.groups.map(g => [g.group.id, g]))
+    expect([...box.keys()].sort()).toEqual(['h1', 'h2', 'pod', 'vpc'])
+    const parentOf = new Map(spec.groups.map(g => [g.id, g.parent]))
+    for (const g of layout.groups) {
+      const parent = g.group.parent === undefined ? undefined : box.get(g.group.parent)
+      if (parent) expect(inside(g, parent)).toBe(true)
+    }
+    for (const n of layout.nodes.values()) {
+      const chain = new Set<string>()
+      for (let id = n.node.group; id !== undefined; id = parentOf.get(id)) chain.add(id)
+      for (const g of layout.groups) {
+        if (chain.has(g.group.id)) expect(inside(n, g)).toBe(true)
+        else expect(overlaps(n, g)).toBe(false)
+      }
+    }
+    // 外层先画，内层的框压在上面
+    const ids = layout.groups.map(g => g.group.id)
+    expect(ids.indexOf('vpc') < ids.indexOf('h1') && ids.indexOf('h1') < ids.indexOf('pod')).toBe(true)
+  })
+}
+
+test('部署图：文字版按层缩进列出嵌套分组', () => {
+  const text = diagramText(parse(DEPLOY))
+  expect(text).toContain('- VPC\n  - 主机 app-1：nginx\n    - 容器组：api、worker\n  - 主机 db-1：PostgreSQL')
+})
+
+// ---------- 实体关系图 ----------
+
+const ER = {
+  type: 'er',
+  title: '订单数据模型',
+  entities: [
+    { id: 'user', label: 'users', fields: [{ name: 'id', type: 'bigint', key: 'pk' }, 'email'] },
+    { id: 'order', label: 'orders', fields: [{ name: 'id', key: 'PK' }, { name: 'user_id', type: 'bigint', key: 'fk' }] },
+    { id: 'tag', label: 'tags', fields: [{ name: 'id', key: 'pk' }] },
+    { id: 'emp', label: 'employees', fields: [{ name: 'manager_id', key: 'pk,fk' }] },
+  ],
+  relations: [
+    { from: 'user', to: 'order', cardinality: '1:N', label: '下单' },
+    { from: 'order', to: 'tag', cardinality: 'n:m' },
+    { from: 'emp', to: 'emp', label: '管理' },
+  ],
+  highlight: ['user', 'order'],
+}
+
+test('parseDiagramSpec er：实体、关系、基数、键写错时说明位置', () => {
+  expect(parseError({ type: 'er', entities: [] })).toContain('entities 应是非空数组')
+  expect(parseError({ type: 'er', entities: [{ id: 'a' }, { id: 'a' }] })).toContain('"a" 重复')
+  expect(parseError({ type: 'er', entities: [{ id: 'a' }], relations: [{ from: 'a', to: 'b' }] })).toContain('relations[0].to "b" 不是任何实体的 id')
+  expect(parseError({ type: 'er', entities: [{ id: 'a' }], relations: [{ from: 'a', to: 'a', cardinality: '2:3' }] })).toContain('cardinality')
+  expect(parseError({ type: 'er', entities: [{ id: 'a', fields: [{ name: 'x', key: 'idx' }] }] })).toContain('fields[0].key')
+  expect(parseError({ type: 'er', entities: [{ id: 'a' }], direction: 'RL' })).toContain('direction')
+  const spec = parse(ER) as ErSpec
+  expect(spec.direction).toBe('LR')
+  expect(spec.relations.map(r => `${r.fromCard}:${r.toCard}`)).toEqual(['1:N', 'N:N', '1:N'])
+  expect(spec.entities[0]?.fields[1]).toEqual({ name: 'email' })
+  expect(spec.entities[1]?.fields[0]?.key).toBe('pk')
+  expect(spec.entities[3]?.fields[0]?.key).toBe('pk,fk')
+})
+
+test('实体关系图：实体框按字段数加高、互不重叠，连线两端用基数记号，高亮的关系用强调色', () => {
+  const spec = parse(ER) as ErSpec
+  const layout = layoutEr(spec)
+  const nodes = [...layout.nodes.values()]
+  for (const p of nodes) for (const q of nodes) if (p !== q) expect(overlaps(p, q)).toBe(false)
+  expect((layout.nodes.get('user')?.h ?? 0) > (layout.nodes.get('tag')?.h ?? 0)).toBe(true)
+  const svg = renderDiagramSvg(spec)
+  expect(svg).toContain('marker-start="url(#oneon)" marker-end="url(#manyon)"')
+  expect(svg).toContain('marker-start="url(#many)" marker-end="url(#many)"')
+  expect(svg).toContain('>PK FK</text>')
+  expect(svg).toContain('>user_id</text>')
+  expect(svg).toContain('>bigint</text>')
+  expect(svg.match(/class="hl"/g)?.length).toBe(2)
+  expect(diagramAlt(spec)).toBe('实体关系图「订单数据模型」：4 个实体（users、orders、tags、employees），3 条关系')
+  expect(diagramText(spec)).toContain('- **users**：PK id bigint，email')
+  expect(diagramText(spec)).toContain('- users 1—N orders（下单）')
+})
+
+test('实体关系图：字段超过上限时只画前面的，末行写还剩几个', () => {
+  const fields = Array.from({ length: 25 }, (_, i) => `f${i}`)
+  const svg = renderDiagramSvg(parse({ type: 'er', entities: [{ id: 'a', fields }] }))
+  expect(svg).toContain('>f18</text>')
+  expect(svg).not.toContain('>f19</text>')
+  expect(svg).toContain('>…另 6 个字段</text>')
+})
+
+test('回复里的 er 图画成 Svg', async ($, on) => {
+  engineDrawsText(on)
+  const ui = await $.ui.mount({ ...MSG, surface: 'desktop', viewport: { columns: 200, rows: 60 }, props: { text: fence(ER), isFirstOfReply: true } })
+  expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).toContain('实体关系图')
+  await ui.unmount()
+})
+
+// ---------- 看大图 ----------
+
+const VIEWER_PANE = {
+  plugin: 'lucid',
+  component: 'Pane',
+  requestId: 'lucid-viewer',
+  props: { title: '看大图', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+} as const
+
+test('看大图：点按钮打开侧边面板，面板里按面板宽度画同一张图，放大 / 缩小 / 适应宽度改变画的宽度', async ($, on) => {
+  engineDrawsText(on)
+  const opened: { id: string; title?: string; columns?: number }[] = []
+  on('ui.open', (_, e) => {
+    opened.push({ id: e.id, title: e.title, columns: e.columns })
+    return { value: { isPlaced: true } } as never
+  })
+  const msg = await $.ui.mount({ ...MSG, surface: 'desktop', viewport: { columns: 120, rows: 60 }, props: { text: fence(ARCH), isFirstOfReply: true } })
+  const inline = String((await msg.find({ type: 'Svg' }))?.props.source)
+  await msg.press({ key: 'view0' })
+  expect(opened).toEqual([{ id: 'lucid-viewer', title: '看大图：下单链路', columns: 400 }])
+  await msg.unmount()
+
+  const pane = await $.ui.mount({ ...VIEWER_PANE, surface: 'desktop' })
+  const svgWidth = async () => Number((await pane.find({ type: 'Svg' }))?.props.width)
+  // 默认「适应宽度」：不给 Svg 传宽高，只把 SVG 声明的尺寸放大，viewBox 和内容不变，交给面板按宽度收
+  const svg = await pane.find({ type: 'Svg' })
+  expect(svg?.props.width).toBeUndefined()
+  expect(svg?.props.height).toBeUndefined()
+  const source = String(svg?.props.source)
+  expect(source).toMatch(/^<svg [^>]*width="4000"/)
+  expect(source.replace(/<svg\b[^>]*>/, '')).toBe(inline.replace(/<svg\b[^>]*>/, ''))
+  expect(/viewBox="[^"]+"/.exec(source)?.[0]).toBe(/viewBox="[^"]+"/.exec(inline)?.[0])
+  expect((await pane.find({ type: 'Text', text: /适应宽度/ }))?.text).toBe('适应宽度')
+  const fit = 100 * 8 - 16
+  await pane.press({ key: 'in' })
+  expect(await svgWidth()).toBe(Math.round(fit * 1.5))
+  await pane.press({ key: 'in' })
+  await pane.press({ key: 'in' })
+  await pane.press({ key: 'in' })
+  // 最多放大到 4 倍
+  expect(await svgWidth()).toBe(fit * 4)
+  // 从上限一路缩小，经过 1 附近时归回「适应宽度」
+  await pane.press({ key: 'out' })
+  await pane.press({ key: 'out' })
+  await pane.press({ key: 'out' })
+  expect((await pane.find({ type: 'Svg' }))?.props.width).toBeUndefined()
+  await pane.press({ key: 'fit' })
+  await pane.press({ key: 'out' })
+  expect(await svgWidth()).toBe(Math.round(fit / 1.5))
+  expect((await pane.find({ type: 'Text', text: /67%/ }))?.text).toContain('67%')
+  await pane.unmount()
+})
+
+test('看大图：还没选图时面板给出提示；终端里不画图', async ($, on) => {
+  engineDrawsText(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  const desktop = await $.ui.mount({ ...VIEWER_PANE, surface: 'desktop' })
+  expect(await desktop.find({ type: 'Svg' })).toBeUndefined()
+  expect((await desktop.find({ type: 'Text', text: /看大图/ }))?.text).toContain('点「看大图」')
+  await desktop.unmount()
+  // 先在桌面端选一张图，再在终端里看面板：只给文字提示，不画 Svg
+  const msg = await $.ui.mount({ ...MSG, surface: 'desktop', viewport: { columns: 120, rows: 60 }, props: { text: fence(ARCH), isFirstOfReply: true } })
+  await msg.press({ key: 'view0' })
+  await msg.unmount()
+  const terminal = await $.ui.mount({ ...VIEWER_PANE, surface: 'terminal' })
+  expect(await terminal.find({ type: 'Svg' })).toBeUndefined()
+  expect((await terminal.find({ type: 'Text', text: /终端/ }))?.text).toContain('终端里画不了图')
+  await terminal.unmount()
 })

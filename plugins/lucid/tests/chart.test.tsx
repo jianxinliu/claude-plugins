@@ -96,7 +96,7 @@ for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
 
     // 保存按钮只在有悬停、有本机下载目录的端上出现。
     const saveButtons = await ui.findAll({ type: 'Button' })
-    expect(saveButtons.length).toBe(surface === 'mobile' ? 0 : 4)
+    expect(saveButtons.length).toBe(surface === 'mobile' ? 0 : 5)
     await ui.unmount()
   })
 }

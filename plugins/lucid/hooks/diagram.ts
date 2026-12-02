@@ -1,4 +1,5 @@
-// 把 ```diagram 代码块（JSON）画成流程图 / 架构图（type: "flow"）或时序图（type: "sequence"）。
+// 把 ```diagram 代码块（JSON）画成流程图 / 架构图 / 状态机 / 部署图（type: "flow"）、时序图（type: "sequence"）
+// 或实体关系图（type: "er"）。
 // 纯函数，不依赖 DOM / Node；流程图的排版用 dagre（vendor/dagre，MIT），时序图自己排。
 // 依据：顺序与关系属于空间型信息，用图比用文字快（docs 里的 R9）；节点不宜过多，
 // 工作记忆约 4±1 个组块，所以技能里建议一张图 7 个节点左右，上限这里放宽到 40。
@@ -6,12 +7,15 @@
 import dagre from '../vendor/dagre/dagre.mjs'
 import { escapeXml, estimateTextWidth, f1, fitText, FONT } from './svg'
 
-export type NodeKind = 'box' | 'db' | 'user' | 'external' | 'queue'
-const NODE_KINDS: readonly NodeKind[] = ['box', 'db', 'user', 'external', 'queue']
+// start / end 是状态机的初始、终止状态：画成实心圆和靶心圆，文字只用在替代说明和终端文字版里。
+export type NodeKind = 'box' | 'db' | 'user' | 'external' | 'queue' | 'start' | 'end'
+const NODE_KINDS: readonly NodeKind[] = ['box', 'db', 'user', 'external', 'queue', 'start', 'end']
+const isCircle = (k: NodeKind) => k === 'start' || k === 'end'
 
 export type FlowNode = { id: string; label: string; kind: NodeKind; group?: string }
 export type FlowEdge = { from: string; to: string; label?: string; dashed: boolean }
-export type FlowGroup = { id: string; label: string }
+// parent 让分组嵌套（部署图：网络里套主机、主机里套容器）。
+export type FlowGroup = { id: string; label: string; parent?: string }
 
 export type FlowSpec = {
   type: 'flow'
@@ -35,12 +39,31 @@ export type SequenceSpec = {
   autonumber: boolean
 }
 
-export type DiagramSpec = FlowSpec | SequenceSpec
+export type ErKey = 'pk' | 'fk' | 'pk,fk'
+export type ErField = { name: string; type?: string; key?: ErKey }
+export type ErEntity = { id: string; label: string; fields: ErField[] }
+export type ErCard = '1' | 'N'
+export type ErRelation = { from: string; to: string; fromCard: ErCard; toCard: ErCard; label?: string; dashed: boolean }
+
+export type ErSpec = {
+  type: 'er'
+  title?: string
+  direction: 'TB' | 'LR'
+  entities: ErEntity[]
+  relations: ErRelation[]
+  highlight: string[]
+}
+
+export type DiagramSpec = FlowSpec | SequenceSpec | ErSpec
 
 export const MAX_NODES = 40
 export const MAX_EDGES = 80
 export const MAX_ACTORS = 8
 export const MAX_STEPS = 60
+export const MAX_GROUP_DEPTH = 3
+export const MAX_FIELDS = 20
+// 同一节点最多两条指回自己的连线：分别画在节点两侧。
+export const MAX_SELF_LOOPS = 2
 
 export type DiagramParse = { ok: true; spec: DiagramSpec } | { ok: false; error: string }
 
@@ -58,7 +81,8 @@ export function parseDiagramSpec(source: string): DiagramParse {
   if (!isObj(value)) return { ok: false, error: '顶层应是对象 {type, ...}' }
   if (value.type === 'flow') return parseFlow(value)
   if (value.type === 'sequence') return parseSequence(value)
-  return { ok: false, error: `type 应为 "flow" 或 "sequence"，实际是 ${JSON.stringify(value.type)}` }
+  if (value.type === 'er') return parseEr(value)
+  return { ok: false, error: `type 应为 "flow"、"sequence" 或 "er"，实际是 ${JSON.stringify(value.type)}` }
 }
 
 function parseFlow(v: Obj): DiagramParse {
@@ -71,11 +95,15 @@ function parseFlow(v: Obj): DiagramParse {
     if (!Array.isArray(v.groups)) return { ok: false, error: 'groups 应是数组' }
     for (const [i, g] of v.groups.entries()) {
       const id = isObj(g) ? str(g.id) : undefined
-      if (!isObj(g) || id === undefined) return { ok: false, error: `groups[${i}] 应是 {id, label}` }
-      groups.push({ id, label: str(g.label) ?? id })
+      if (!isObj(g) || id === undefined) return { ok: false, error: `groups[${i}] 应是 {id, label, parent?}` }
+      // 重复的 id 只认第一个：0.9.0 及以前容忍重复，旧回复里这样写的图升级后要照样画得出来。
+      if (groups.some(x => x.id === id)) continue
+      groups.push({ id, label: str(g.label) ?? id, parent: str(g.parent) })
     }
   }
   const groupIds = new Set(groups.map(g => g.id))
+  const groupError = checkGroupParents(groups, groupIds)
+  if (groupError) return { ok: false, error: groupError }
   const nodes: FlowNode[] = []
   const ids = new Set<string>()
   for (const [i, n] of v.nodes.entries()) {
@@ -108,6 +136,8 @@ function parseFlow(v: Obj): DiagramParse {
       edges.push({ from: e.from as string, to: e.to as string, label: str(e.label), dashed: e.style === 'dashed' })
     }
   }
+  const loopError = checkSelfLoops(edges)
+  if (loopError) return { ok: false, error: loopError }
   let highlight: string[] = []
   if (v.highlight !== undefined) {
     if (!Array.isArray(v.highlight)) return { ok: false, error: 'highlight 应是节点 id 组成的数组' }
@@ -159,6 +189,114 @@ function parseSequence(v: Obj): DiagramParse {
   return { ok: true, spec: { type: 'sequence', title: str(v.title), actors, steps, autonumber: v.autonumber === true } }
 }
 
+function checkGroupParents(groups: readonly FlowGroup[], ids: ReadonlySet<string>): string | undefined {
+  const parentOf = new Map(groups.map(g => [g.id, g.parent]))
+  for (const [i, g] of groups.entries()) {
+    if (g.parent === undefined) continue
+    if (!ids.has(g.parent)) return `groups[${i}].parent ${JSON.stringify(g.parent)} 不在 groups 里`
+    let depth = 1
+    for (let p: string | undefined = g.parent; p !== undefined; p = parentOf.get(p)) {
+      if (p === g.id) return `groups[${i}] "${g.id}" 的 parent 绕回了自己`
+      depth++
+      if (depth > MAX_GROUP_DEPTH) return `groups[${i}] "${g.id}" 嵌套超过 ${MAX_GROUP_DEPTH} 层，请拆图`
+    }
+  }
+  return undefined
+}
+
+function checkSelfLoops(edges: readonly { from: string; to: string }[]): string | undefined {
+  const count = new Map<string, number>()
+  for (const e of edges) if (e.from === e.to) count.set(e.from, (count.get(e.from) ?? 0) + 1)
+  for (const [id, n] of count) {
+    if (n > MAX_SELF_LOOPS) return `节点 "${id}" 有 ${n} 条指回自己的连线，最多 ${MAX_SELF_LOOPS} 条，请把标签合并`
+  }
+  return undefined
+}
+
+function parseErKey(v: unknown): ErKey | undefined | null {
+  if (v === undefined) return undefined
+  if (typeof v !== 'string') return null
+  const k = v.toLowerCase()
+  const pk = k.includes('pk')
+  const fk = k.includes('fk')
+  if (k.replace(/pk|fk|[\s,，/+]/g, '') !== '' || (!pk && !fk)) return null
+  return pk && fk ? 'pk,fk' : pk ? 'pk' : 'fk'
+}
+
+function parseCard(v: unknown): [ErCard, ErCard] | undefined {
+  if (v === undefined) return ['1', 'N']
+  if (typeof v !== 'string') return undefined
+  const m = /^\s*(1|n|m)\s*:\s*(1|n|m)\s*$/i.exec(v)
+  if (!m) return undefined
+  const card = (x: string): ErCard => (x === '1' ? '1' : 'N')
+  return [card(m[1] as string), card(m[2] as string)]
+}
+
+function parseEr(v: Obj): DiagramParse {
+  if (!Array.isArray(v.entities) || v.entities.length === 0) return { ok: false, error: 'entities 应是非空数组' }
+  if (v.entities.length > MAX_NODES) {
+    return { ok: false, error: `entities 有 ${v.entities.length} 个，超过上限 ${MAX_NODES}，请拆成几张图` }
+  }
+  const entities: ErEntity[] = []
+  const ids = new Set<string>()
+  for (const [i, en] of v.entities.entries()) {
+    const id = isObj(en) ? str(en.id) : undefined
+    if (!isObj(en) || id === undefined) return { ok: false, error: `entities[${i}] 应是 {id, label?, fields?}` }
+    if (ids.has(id)) return { ok: false, error: `entities[${i}].id "${id}" 重复` }
+    ids.add(id)
+    const fields: ErField[] = []
+    if (en.fields !== undefined) {
+      if (!Array.isArray(en.fields)) return { ok: false, error: `entities[${i}].fields 应是数组` }
+      for (const [j, f] of en.fields.entries()) {
+        if (typeof f === 'string' && f.trim() !== '') {
+          fields.push({ name: f })
+          continue
+        }
+        const name = isObj(f) ? str(f.name) : undefined
+        if (!isObj(f) || name === undefined) return { ok: false, error: `entities[${i}].fields[${j}] 应是字段名或 {name, type?, key?}` }
+        const key = parseErKey(f.key)
+        if (key === null) return { ok: false, error: `entities[${i}].fields[${j}].key 应为 "pk"、"fk" 或 "pk,fk"，实际是 ${JSON.stringify(f.key)}` }
+        fields.push({ name, type: str(f.type), key })
+      }
+    }
+    entities.push({ id, label: str(en.label) ?? id, fields })
+  }
+  const relations: ErRelation[] = []
+  if (v.relations !== undefined) {
+    if (!Array.isArray(v.relations)) return { ok: false, error: 'relations 应是数组' }
+    if (v.relations.length > MAX_EDGES) return { ok: false, error: `relations 有 ${v.relations.length} 条，超过上限 ${MAX_EDGES}` }
+    for (const [i, r] of v.relations.entries()) {
+      if (!isObj(r)) return { ok: false, error: `relations[${i}] 应是 {from, to, cardinality?, label?}` }
+      for (const end of ['from', 'to'] as const) {
+        const id = str(r[end])
+        if (id === undefined || !ids.has(id)) {
+          return { ok: false, error: `relations[${i}].${end} ${JSON.stringify(r[end])} 不是任何实体的 id` }
+        }
+      }
+      const card = parseCard(r.cardinality)
+      if (!card) {
+        return { ok: false, error: `relations[${i}].cardinality 应为 "1:1"、"1:N"、"N:1" 或 "N:M"，实际是 ${JSON.stringify(r.cardinality)}` }
+      }
+      relations.push({ from: r.from as string, to: r.to as string, fromCard: card[0], toCard: card[1], label: str(r.label), dashed: r.style === 'dashed' })
+    }
+  }
+  const loopError = checkSelfLoops(relations)
+  if (loopError) return { ok: false, error: loopError.replace('节点', '实体') }
+  let highlight: string[] = []
+  if (v.highlight !== undefined) {
+    if (!Array.isArray(v.highlight)) return { ok: false, error: 'highlight 应是实体 id 组成的数组' }
+    const bad = v.highlight.find(h => typeof h !== 'string' || !ids.has(h))
+    if (bad !== undefined) return { ok: false, error: `highlight 里的 ${JSON.stringify(bad)} 不是任何实体的 id` }
+    highlight = v.highlight as string[]
+  }
+  if (v.direction !== undefined && v.direction !== 'LR' && v.direction !== 'TB') {
+    return { ok: false, error: `direction 应为 "TB" 或 "LR"，实际是 ${JSON.stringify(v.direction)}` }
+  }
+  // 实体框是竖长的表格，默认从左往右排更省纵向空间。
+  const direction = v.direction === 'TB' ? 'TB' : 'LR'
+  return { ok: true, spec: { type: 'er', title: str(v.title), direction, entities, relations, highlight } }
+}
+
 // ---------- 配色 ----------
 
 const LIGHT = {
@@ -189,7 +327,8 @@ function themeCss(t: typeof LIGHT): string {
     `.node{fill:${t.node};stroke:${t.line}}.hl{fill:${t.accentFill};stroke:${t.accent}}` +
     `.edge{stroke:${t.line};fill:none}.edge.on{stroke:${t.accent}}.arrow{fill:${t.line}}.arrow.on{fill:${t.accent}}` +
     `.lbl{fill:${t.surface}}.life{stroke:${t.line}}.note{fill:${t.node};stroke:${t.line}}` +
-    `.num{fill:${t.ink2}}.numt{fill:${t.surface}}${groups}`
+    `.num{fill:${t.ink2}}.numt{fill:${t.surface}}.dot{fill:${t.ink}}.dot.on{fill:${t.accent}}` +
+    `.key{fill:${t.accent}}.sep{stroke:${t.line}}.mk{stroke:${t.line};fill:none}.mk.on{stroke:${t.accent}}${groups}`
   )
 }
 
@@ -203,6 +342,14 @@ const MARKERS =
   `<defs>` +
   `<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="arrow" d="M0 0L10 5L0 10z"/></marker>` +
   `<marker id="ahon" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="arrow on" d="M0 0L10 5L0 10z"/></marker>` +
+  // 实体关系图的基数：「一」是一道竖线，「多」是鸟爪。按用户坐标定大小，不随线宽缩放；尖端（x=14）落在实体框边上。
+  ['', 'on']
+    .map(
+      on =>
+        `<marker id="one${on}" viewBox="0 0 14 14" refX="14" refY="7" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="mk${on ? ' on' : ''}" stroke-width="1.5" d="M8 1V13"/></marker>` +
+        `<marker id="many${on}" viewBox="0 0 14 14" refX="14" refY="7" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="mk${on ? ' on' : ''}" stroke-width="1.5" d="M2 7L14 1M2 7L14 13M2 1V13"/></marker>`,
+    )
+    .join('') +
   `</defs>`
 
 const MAX_SVG_CHARS = 120_000
@@ -224,7 +371,9 @@ function wrapSvg(width: number, height: number, body: string): string {
 }
 
 export function renderDiagramSvg(spec: DiagramSpec): string {
-  return spec.type === 'flow' ? renderFlow(spec) : renderSequence(spec)
+  if (spec.type === 'flow') return renderFlow(spec)
+  if (spec.type === 'er') return renderEr(spec)
+  return renderSequence(spec)
 }
 
 // 节点文字里的 \n 只在图上分行；写进一行文字（替代说明、终端文字版）时换成空格。
@@ -233,8 +382,14 @@ export function flatLabel(label: string): string {
 }
 
 export function diagramAlt(spec: DiagramSpec): string {
+  if (spec.type === 'er') {
+    return `实体关系图${spec.title ? `「${spec.title}」` : ''}：${spec.entities.length} 个实体（${spec.entities
+      .slice(0, 6)
+      .map(e => e.label)
+      .join('、')}${spec.entities.length > 6 ? '等' : ''}），${spec.relations.length} 条关系`
+  }
   if (spec.type === 'flow') {
-    const kind = spec.groups.length > 0 ? '架构图' : '流程图'
+    const kind = spec.nodes.some(n => isCircle(n.kind)) ? '状态图' : spec.groups.length > 0 ? '架构图' : '流程图'
     return `${kind}${spec.title ? `「${spec.title}」` : ''}：${spec.nodes.length} 个节点（${spec.nodes
       .slice(0, 6)
       .map(n => flatLabel(n.label))
@@ -287,25 +442,66 @@ const labelBox = (l: { x: number; y: number; w: number }): Bounds => ({ x0: l.x 
 // 分组在 dagre 里也是一个节点。名字加一个节点 id 里不会出现的控制字符前缀，免得和模型写的节点 id 撞名。
 const groupKey = (id: string) => `\u0001group:${id}`
 
-export function layoutFlow(spec: FlowSpec): FlowLayout {
+// 指回自己的连线不交给 dagre（它给的折点会落到节点外面乱飞），这里自己画成节点侧边的小环：
+// LR 时画在节点上下（左右是进出的连线），TB 时画在左右。给 dagre 的节点尺寸按环和标签对称加大，
+// 中心不变，dagre 就会为它们留出位置；连线端点最后再按节点真实大小收回到边上。
+const LOOP = 30
+// 环两条腿之间的半宽，节点太窄时按节点尺寸缩小。
+const LOOP_HALF = 20
+const LOOP_GAP = 4
+const CIRCLE = 22
+
+type Measured = { lines: string[]; w: number; h: number }
+
+function measureNode(n: FlowNode): Measured {
+  if (isCircle(n.kind)) return { lines: [], w: CIRCLE, h: CIRCLE }
+  const lines = nodeLines(n.label)
+  const textW = Math.max(...lines.map(l => estimateTextWidth(l)))
+  const w = Math.max(NODE_MIN_W, Math.min(NODE_MAX_W, textW + 2 * NODE_PAD_X))
+  return { lines, w, h: 2 * NODE_PAD_Y + lines.length * LINE_H }
+}
+
+// 从 inside 点沿着指向 outside 点的方向，求和节点外形的交点。
+function clipToNode(p: PlacedNode, inside: Pt, outside: Pt): Pt {
+  const cx = p.x + p.w / 2
+  const cy = p.y + p.h / 2
+  const dx = outside.x - inside.x
+  const dy = outside.y - inside.y
+  const len = Math.hypot(dx, dy)
+  if (len < 1e-6) return { x: cx, y: cy }
+  if (isCircle(p.node.kind)) {
+    const r = p.w / 2
+    return { x: cx + (dx / len) * r, y: cy + (dy / len) * r }
+  }
+  const sx = dx === 0 ? Infinity : p.w / 2 / Math.abs(dx)
+  const sy = dy === 0 ? Infinity : p.h / 2 / Math.abs(dy)
+  const s = Math.min(sx, sy)
+  return { x: cx + dx * s, y: cy + dy * s }
+}
+
+export function layoutFlow(spec: FlowSpec, measure: (n: FlowNode) => Measured = measureNode): FlowLayout {
   const horizontal = spec.direction === 'LR'
   const g = new dagre.graphlib.Graph({ compound: true, multigraph: true })
   // ranksep 要放得下分组标题：组框的上沿和组里第一层节点之间隔一个 ranksep。
-  g.setGraph({ rankdir: horizontal ? 'LR' : 'TB', nodesep: 36, ranksep: GROUP_LABEL + 2 * GROUP_PAD, edgesep: 18, marginx: 0, marginy: 0 })
+  // LR 时组框的上沿落在 dagre 的「同层间距」方向：组的边界在 dagre 里是宽度为 0 的占位点，
+  // 和真实节点隔 nodesep/2 + edgesep/2，两层嵌套的边界之间隔 edgesep。每层组框收紧后要在上方放一行标题
+  // （GROUP_PAD + GROUP_LABEL），所以这两个间距都要放得下它，否则组外节点会压到组框上。
+  const hasGroups = spec.nodes.some(n => n.group !== undefined)
+  const groupRoom = GROUP_PAD + GROUP_LABEL + 4
+  const nodesep = horizontal && hasGroups ? groupRoom : 36
+  const edgesep = horizontal && hasGroups ? groupRoom : 18
+  g.setGraph({ rankdir: horizontal ? 'LR' : 'TB', nodesep, ranksep: GROUP_LABEL + 2 * GROUP_PAD, edgesep, marginx: 0, marginy: 0 })
   g.setDefaultEdgeLabel(() => ({}))
 
-  const used = new Set(spec.nodes.flatMap(n => (n.group === undefined ? [] : [n.group])))
-  for (const grp of spec.groups) if (used.has(grp.id)) g.setNode(groupKey(grp.id), {})
-
-  const sizes = new Map<string, { lines: string[]; w: number; h: number }>()
+  const groupById = new Map(spec.groups.map(grp => [grp.id, grp]))
+  // 有节点、或子分组里有节点的分组才画。
+  const used = new Set<string>()
   for (const n of spec.nodes) {
-    const lines = nodeLines(n.label)
-    const textW = Math.max(...lines.map(l => estimateTextWidth(l)))
-    const w = Math.max(NODE_MIN_W, Math.min(NODE_MAX_W, textW + 2 * NODE_PAD_X))
-    const h = 2 * NODE_PAD_Y + lines.length * LINE_H
-    sizes.set(n.id, { lines, w, h })
-    g.setNode(n.id, { width: w, height: h })
-    if (n.group !== undefined) g.setParent(n.id, groupKey(n.group))
+    for (let id = n.group; id !== undefined && !used.has(id); id = groupById.get(id)?.parent) used.add(id)
+  }
+  for (const grp of spec.groups) if (used.has(grp.id)) g.setNode(groupKey(grp.id), {})
+  for (const grp of spec.groups) {
+    if (used.has(grp.id) && grp.parent !== undefined) g.setParent(groupKey(grp.id), groupKey(grp.parent))
   }
 
   // 标签的宽度交给 dagre 占位，画的时候用同一个值，两边不会对不上。
@@ -314,7 +510,40 @@ export function layoutFlow(spec: FlowSpec): FlowLayout {
     const text = fitText(e.label, EDGE_LABEL_MAX, 12)
     return { text, w: estimateTextWidth(text, 12) + 12 }
   })
+
+  // 每个节点的自环，按出现顺序分到两侧。
+  const loops = new Map<string, number[]>()
   spec.edges.forEach((e, i) => {
+    if (e.from === e.to) loops.set(e.from, [...(loops.get(e.from) ?? []), i])
+  })
+  // 环在一侧要占的厚度：LR 画在上下，占环高 + 半个标签高；TB 画在左右，占环宽 + 间隙 + 标签宽。
+  const loopDepth = (i: number) => {
+    const size = labelSizes[i]
+    return horizontal ? LOOP + (size ? EDGE_LABEL_H / 2 + LOOP_GAP : 0) : LOOP + (size ? LOOP_GAP + size.w : 0)
+  }
+
+  const sizes = new Map<string, Measured>()
+  for (const n of spec.nodes) {
+    const size = measure(n)
+    sizes.set(n.id, size)
+    let { w, h } = size
+    const mine = loops.get(n.id) ?? []
+    if (mine.length > 0) {
+      const depth = Math.max(...mine.map(loopDepth))
+      if (horizontal) {
+        h += 2 * depth
+        w = Math.max(w, ...mine.map(i => (labelSizes[i]?.w ?? 0) + 8), 2 * LOOP_HALF + 16)
+      } else {
+        w += 2 * depth
+        h = Math.max(h, 2 * LOOP_HALF)
+      }
+    }
+    g.setNode(n.id, { width: w, height: h })
+    if (n.group !== undefined) g.setParent(n.id, groupKey(n.group))
+  }
+
+  spec.edges.forEach((e, i) => {
+    if (e.from === e.to) return
     const size = labelSizes[i]
     g.setEdge(e.from, e.to, { width: size?.w ?? 0, height: size ? EDGE_LABEL_H : 0, labelpos: 'c' }, `e${i}`)
   })
@@ -329,38 +558,95 @@ export function layoutFlow(spec: FlowSpec): FlowLayout {
     if (!at || !size) continue
     nodes.set(n.id, { node: n, lines: size.lines, x: (at.x ?? 0) - size.w / 2, y: (at.y ?? 0) - size.h / 2, w: size.w, h: size.h })
   }
+  // 节点被加大过（有自环）或是圆形时，dagre 算的端点落在加大后的框或外接方框上，收回到真实外形的边上。
+  const needsClip = (id: string) => loops.has(id) || isCircle(byId.get(id)?.kind ?? 'box')
 
   const edges: PlacedEdge[] = spec.edges.map((e, i) => {
+    const size = labelSizes[i]
+    if (e.from === e.to) {
+      const p = nodes.get(e.from)
+      if (!p) return { edge: e, points: [] }
+      const side = (loops.get(e.from) ?? []).indexOf(i) === 0 ? -1 : 1
+      return { edge: e, ...selfLoop(p, side, horizontal, size) }
+    }
     const at = g.edge(e.from, e.to, `e${i}`)
     const points = (at?.points ?? []).map(p => ({ x: p.x, y: p.y }))
-    const size = labelSizes[i]
+    const from = nodes.get(e.from)
+    const to = nodes.get(e.to)
+    if (points.length >= 2 && from && needsClip(e.from)) {
+      const center = { x: from.x + from.w / 2, y: from.y + from.h / 2 }
+      points[0] = clipToNode(from, center, points[1] as Pt)
+    }
+    if (points.length >= 2 && to && needsClip(e.to)) {
+      const center = { x: to.x + to.w / 2, y: to.y + to.h / 2 }
+      points[points.length - 1] = clipToNode(to, center, points[points.length - 2] as Pt)
+    }
     const label = size === undefined || at?.x === undefined || at.y === undefined ? undefined : { ...size, x: at.x, y: at.y }
     return { edge: e, points, label }
   })
 
-  // 组框按成员节点和组内连线的标签收紧（dagre 给的组框在上下各多留一层，显得松）。
-  // dagre 已保证组外节点不落在它的组框里，收紧后的框在它里面，所以也不会压到组外节点。
-  // 标题画在框内上沿，框的上方多留出标题的高度。
-  const groups: PlacedGroup[] = []
-  spec.groups.forEach((grp, index) => {
-    if (!used.has(grp.id)) return
-    const inGroup = (id: string) => byId.get(id)?.group === grp.id
+  // 组框按成员节点（连同自环）、组内连线的标签、子分组的框收紧（dagre 给的组框在上下各多留一层，显得松）。
+  // 由内向外算：先算最深的子分组，外层再把它装进去。标题画在框内上沿，框的上方多留出标题的高度。
+  const depthOf = (id: string) => {
+    let d = 0
+    for (let p = groupById.get(id)?.parent; p !== undefined; p = groupById.get(p)?.parent) d++
+    return d
+  }
+  const within = (groupId: string, nodeGroup: string | undefined) => {
+    for (let id = nodeGroup; id !== undefined; id = groupById.get(id)?.parent) if (id === groupId) return true
+    return false
+  }
+  const nodeBox = (p: PlacedNode): Bounds => {
+    const box = { x0: p.x, y0: p.y, x1: p.x + p.w, y1: p.y + p.h }
+    for (const e of edges) {
+      if (e.edge.from !== p.node.id || e.edge.to !== p.node.id) continue
+      for (const pt of e.points) {
+        box.x0 = Math.min(box.x0, pt.x)
+        box.y0 = Math.min(box.y0, pt.y)
+        box.x1 = Math.max(box.x1, pt.x)
+        box.y1 = Math.max(box.y1, pt.y)
+      }
+      if (e.label) {
+        const b = labelBox(e.label)
+        box.x0 = Math.min(box.x0, b.x0)
+        box.y0 = Math.min(box.y0, b.y0)
+        box.x1 = Math.max(box.x1, b.x1)
+        box.y1 = Math.max(box.y1, b.y1)
+      }
+    }
+    return box
+  }
+  const placedGroups = new Map<string, PlacedGroup>()
+  const order = spec.groups.map((grp, index) => ({ grp, index })).filter(({ grp }) => used.has(grp.id))
+  for (const { grp, index } of [...order].sort((a, b) => depthOf(b.grp.id) - depthOf(a.grp.id))) {
     const boxes = [
       ...spec.nodes.filter(n => n.group === grp.id).flatMap(n => {
         const p = nodes.get(n.id)
-        return p ? [{ x0: p.x, y0: p.y, x1: p.x + p.w, y1: p.y + p.h }] : []
+        return p ? [nodeBox(p)] : []
       }),
       ...edges.flatMap(e =>
-        e.label && inGroup(e.edge.from) && inGroup(e.edge.to) ? [labelBox(e.label)] : [],
+        e.label && e.edge.from !== e.edge.to && within(grp.id, byId.get(e.edge.from)?.group) && within(grp.id, byId.get(e.edge.to)?.group)
+          ? [labelBox(e.label)]
+          : [],
       ),
+      ...spec.groups.flatMap(child => {
+        const pg = child.parent === grp.id ? placedGroups.get(child.id) : undefined
+        return pg ? [{ x0: pg.x, y0: pg.y, x1: pg.x + pg.w, y1: pg.y + pg.h }] : []
+      }),
     ]
+    if (boxes.length === 0) continue
     const x0 = Math.min(...boxes.map(b => b.x0)) - GROUP_PAD
     const y0 = Math.min(...boxes.map(b => b.y0)) - GROUP_PAD - GROUP_LABEL
     const x1 = Math.max(...boxes.map(b => b.x1)) + GROUP_PAD
     const y1 = Math.max(...boxes.map(b => b.y1)) + GROUP_PAD
     // 不为放下标题把框撑宽：撑出去的部分超出 dagre 留的范围，会压到旁边的组外节点。标题太长就按框宽截断。
-    groups.push({ group: grp, index, x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
-  })
+    placedGroups.set(grp.id, { group: grp, index, x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+  }
+  // 外层先画、内层后画，内层的框和标题压在外层上面。
+  const groups = order.flatMap(({ grp }) => {
+    const pg = placedGroups.get(grp.id)
+    return pg ? [pg] : []
+  }).sort((a, b) => depthOf(a.group.id) - depthOf(b.group.id))
 
   // 把所有内容挪进画布：左上留边距，上方留标题。
   const boxes = [
@@ -400,9 +686,46 @@ export function layoutFlow(spec: FlowSpec): FlowLayout {
   return { nodes, groups, edges, width: Math.max(titleWidth, maxX - minX + 2 * MARGIN), height: maxY - minY + titleSpace + 2 * MARGIN }
 }
 
+// 自环的折点和标签位置。side = -1 画在上方（LR）或左侧（TB），1 画在下方或右侧。
+function selfLoop(p: PlacedNode, side: -1 | 1, horizontal: boolean, size: { text: string; w: number } | undefined): Pick<PlacedEdge, 'points' | 'label'> {
+  const cx = p.x + p.w / 2
+  const cy = p.y + p.h / 2
+  const half = Math.min(LOOP_HALF, (horizontal ? p.w : p.h) / 4)
+  if (horizontal) {
+    const edgeY = side < 0 ? p.y : p.y + p.h
+    const farY = edgeY + side * LOOP
+    const points = [
+      { x: cx - half, y: edgeY },
+      { x: cx - half, y: farY },
+      { x: cx + half, y: farY },
+      { x: cx + half, y: edgeY },
+    ]
+    // 标签压在环的外沿上，和其他连线一样线穿过标签中心。
+    return { points, label: size ? { ...size, x: cx, y: farY } : undefined }
+  }
+  const edgeX = side < 0 ? p.x : p.x + p.w
+  const farX = edgeX + side * LOOP
+  const points = [
+    { x: edgeX, y: cy - half },
+    { x: farX, y: cy - half },
+    { x: farX, y: cy + half },
+    { x: edgeX, y: cy + half },
+  ]
+  return { points, label: size ? { ...size, x: farX + side * (LOOP_GAP + size.w / 2), y: cy } : undefined }
+}
+
 function nodeShape(p: PlacedNode, cls: string): string {
   const { x, y, w, h } = p
+  const cx = x + w / 2
+  const cy = y + h / 2
   switch (p.node.kind) {
+    case 'start':
+      return `<circle class="dot${cls === 'hl' ? ' on' : ''}" cx="${f1(cx)}" cy="${f1(cy)}" r="${f1(w / 2 - 2)}"/>`
+    case 'end':
+      return (
+        `<circle class="${cls}" stroke-width="1.5" cx="${f1(cx)}" cy="${f1(cy)}" r="${f1(w / 2)}"/>` +
+        `<circle class="dot${cls === 'hl' ? ' on' : ''}" cx="${f1(cx)}" cy="${f1(cy)}" r="${f1(w / 2 - 5)}"/>`
+      )
     case 'db': {
       const ry = 6
       return (
@@ -494,6 +817,105 @@ function renderFlow(spec: FlowSpec): string {
     parts.push(nodeShape(p, on ? 'hl' : 'node') + text)
   }
   // 连线标签最后画：dagre 已给它们留了位置，最后画只是保证线不压在字上。
+  parts.push(...labels)
+  return wrapSvg(layout.width, layout.height, parts.join(''))
+}
+
+// ---------- 实体关系图 ----------
+// 实体画成表格：表头是实体名，下面每行一个字段（左边 PK / FK，中间字段名，右边类型）。
+// 排版借用流程图的 dagre 排法，只把节点尺寸换成表格的大小；连线两端用鸟爪记号标基数。
+
+const ER_HEAD = 32
+const ER_ROW = 22
+const ER_PAD = 10
+const ER_KEY_W = 26
+const ER_MIN_W = 140
+const ER_MAX_W = 340
+
+type ErRow = { key?: string; name: string; type?: string; more?: boolean }
+
+function erRows(en: ErEntity): ErRow[] {
+  const keyText = (k?: ErKey) => (k === 'pk' ? 'PK' : k === 'fk' ? 'FK' : k === 'pk,fk' ? 'PK FK' : undefined)
+  const rows: ErRow[] = en.fields.map(f => ({ key: keyText(f.key), name: f.name, type: f.type }))
+  if (rows.length <= MAX_FIELDS) return rows
+  return [...rows.slice(0, MAX_FIELDS - 1), { name: `…另 ${rows.length - MAX_FIELDS + 1} 个字段`, more: true }]
+}
+
+function erSize(en: ErEntity): Measured {
+  const rows = erRows(en)
+  const keyW = rows.some(r => r.key) ? (rows.some(r => r.key === 'PK FK') ? ER_KEY_W + 22 : ER_KEY_W) : 0
+  const rowW = rows.map(r => keyW + estimateTextWidth(r.name, 13) + (r.type ? 16 + estimateTextWidth(r.type, 12) : 0) + 2 * ER_PAD)
+  const w = Math.max(ER_MIN_W, Math.min(ER_MAX_W, Math.max(estimateTextWidth(en.label) + 2 * ER_PAD + 8, ...rowW)))
+  return { lines: [en.label], w, h: ER_HEAD + rows.length * ER_ROW + (rows.length > 0 ? 6 : 0) }
+}
+
+export function layoutEr(spec: ErSpec): FlowLayout {
+  const flow: FlowSpec = {
+    type: 'flow',
+    title: spec.title,
+    direction: spec.direction,
+    nodes: spec.entities.map(e => ({ id: e.id, label: e.label, kind: 'box' })),
+    edges: spec.relations.map(r => ({ from: r.from, to: r.to, label: r.label, dashed: r.dashed })),
+    groups: [],
+    highlight: spec.highlight,
+  }
+  const byId = new Map(spec.entities.map(e => [e.id, e]))
+  return layoutFlow(flow, n => erSize(byId.get(n.id) as ErEntity))
+}
+
+function renderEr(spec: ErSpec): string {
+  const layout = layoutEr(spec)
+  const hl = new Set(spec.highlight)
+  const byId = new Map(spec.entities.map(e => [e.id, e]))
+  const parts: string[] = []
+  if (spec.title) parts.push(`<text class="t title" x="${MARGIN}" y="${MARGIN + 14}">${escapeXml(spec.title)}</text>`)
+
+  const labels: string[] = []
+  layout.edges.forEach((pe, i) => {
+    const r = spec.relations[i] as ErRelation
+    const on = hl.has(r.from) && hl.has(r.to)
+    const m = (c: ErCard) => `url(#${c === '1' ? 'one' : 'many'}${on ? 'on' : ''})`
+    const dash = r.dashed ? ' stroke-dasharray="6 4"' : ''
+    parts.push(
+      `<path class="edge${on ? ' on' : ''}" d="${roundedPath(pe.points)}" stroke-width="${on ? 2.2 : 1.5}"${dash} marker-start="${m(r.fromCard)}" marker-end="${m(r.toCard)}"/>`,
+    )
+    if (pe.label) {
+      const { x, y, w, text } = pe.label
+      labels.push(
+        `<rect class="lbl" x="${f1(x - w / 2)}" y="${f1(y - EDGE_LABEL_H / 2)}" width="${f1(w)}" height="${EDGE_LABEL_H}" rx="4"/>` +
+          `<text class="t2 small" x="${f1(x)}" y="${f1(y)}" text-anchor="middle" dominant-baseline="central">${escapeXml(text)}</text>`,
+      )
+    }
+  })
+
+  for (const p of layout.nodes.values()) {
+    const en = byId.get(p.node.id)
+    if (!en) continue
+    const on = hl.has(en.id)
+    const cls = on ? 'hl' : 'node'
+    const rows = erRows(en)
+    const keyW = rows.some(r => r.key) ? (rows.some(r => r.key === 'PK FK') ? ER_KEY_W + 22 : ER_KEY_W) : 0
+    const out = [
+      `<rect class="${cls}" stroke-width="${on ? 2 : 1.5}" x="${f1(p.x)}" y="${f1(p.y)}" width="${f1(p.w)}" height="${f1(p.h)}" rx="6"/>`,
+      `<text class="t b" x="${f1(p.x + p.w / 2)}" y="${f1(p.y + ER_HEAD / 2)}" text-anchor="middle" dominant-baseline="central">${escapeXml(fitText(en.label, p.w - 2 * ER_PAD))}</text>`,
+    ]
+    if (rows.length > 0) out.push(`<path class="sep" stroke-width="1" d="M${f1(p.x)} ${f1(p.y + ER_HEAD)}H${f1(p.x + p.w)}"/>`)
+    rows.forEach((r, k) => {
+      const y = p.y + ER_HEAD + 3 + k * ER_ROW + ER_ROW / 2
+      if (r.key) out.push(`<text class="key small b" x="${f1(p.x + ER_PAD)}" y="${f1(y)}" dominant-baseline="central">${r.key}</text>`)
+      const typeW = r.type ? estimateTextWidth(r.type, 12) + 16 : 0
+      const nameMax = p.w - 2 * ER_PAD - keyW - typeW
+      out.push(
+        `<text class="${r.more ? 't2' : 't'} small" x="${f1(p.x + ER_PAD + keyW)}" y="${f1(y)}" dominant-baseline="central">${escapeXml(fitText(r.name, nameMax, 13))}</text>`,
+      )
+      if (r.type) {
+        out.push(
+          `<text class="t2 small" x="${f1(p.x + p.w - ER_PAD)}" y="${f1(y)}" text-anchor="end" dominant-baseline="central">${escapeXml(fitText(r.type, p.w / 2, 12))}</text>`,
+        )
+      }
+    })
+    parts.push(out.join(''))
+  }
   parts.push(...labels)
   return wrapSvg(layout.width, layout.height, parts.join(''))
 }
