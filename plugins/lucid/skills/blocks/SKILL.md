@@ -65,14 +65,36 @@ Architecture or flow (`"type": "flow"`):
 {"type": "flow", "title": "瓶颈在库存服务", "direction": "TB", "groups": [{"id": "svc", "label": "服务层"}, {"id": "data", "label": "数据层"}], "nodes": [{"id": "user", "label": "用户", "kind": "user"}, {"id": "order", "label": "订单服务", "group": "svc"}, {"id": "stock", "label": "库存服务", "group": "svc"}, {"id": "db", "label": "MySQL", "kind": "db", "group": "data"}], "edges": [{"from": "user", "to": "order", "label": "HTTPS"}, {"from": "order", "to": "stock", "label": "扣库存"}, {"from": "stock", "to": "db"}], "highlight": ["order", "stock"]}
 ```
 
-- `nodes`: `{"id", "label", "kind"?, "group"?}`. `label` may hold one `\n`: the second line is drawn smaller, for a short qualifier. `kind`: `box` (default), `db`, `queue`, `user`, `external` (dashed, outside your system).
-- `edges`: `{"from", "to", "label"?, "style"?: "dashed"}`. Dashed for async or optional paths. Label edges only where the meaning is not obvious.
-- `groups`: `{"id", "label"}` — layers or boundaries (接入层 / 服务层 / 数据层, VPC, team). A group's nodes are kept together.
+- `nodes`: `{"id", "label", "kind"?, "group"?}`. `label` may hold one `\n`: the second line is drawn smaller, for a short qualifier. `kind`: `box` (default), `db`, `queue`, `user`, `external` (dashed, outside your system), `start` / `end` (state machine initial / final state: a filled dot and a ringed dot; their label is not drawn, only used in the text version).
+- `edges`: `{"from", "to", "label"?, "style"?: "dashed"}`. Dashed for async or optional paths. Label edges only where the meaning is not obvious. `from` equal to `to` draws a small loop beside the node (a state that stays in itself); at most 2 per node.
+- `groups`: `{"id", "label", "parent"?}` — layers or boundaries (接入层 / 服务层 / 数据层, VPC, team). A group's nodes are kept together. `parent` nests a group inside another (deployment: VPC ⊃ host ⊃ container), up to 3 levels.
 - Layout, edge routing and label placement are computed for you (dagre): give only what the diagram must say, never positions or sizes.
 - `direction`: `"TB"` (default, top to bottom) for layered architecture; `"LR"` for a pipeline or step-by-step process.
 - `highlight`: node ids the point is about; edges between two highlighted nodes are highlighted too (R3).
 - Keep it to about 7 nodes (working memory holds ~4 chunks; R5); split a bigger system into an overview and a zoom-in. Hard limit 40 nodes, 80 edges.
 - `title` states the point, as for charts.
+
+State machine — a `flow` with `"direction": "LR"`: nodes are states, one `start` node, `end` nodes for final states; edge labels read `事件 [条件] / 动作`; put terminal and error states in `highlight`:
+
+```diagram
+{"type": "flow", "title": "超时和退款是两个异常出口", "direction": "LR", "nodes": [{"id": "s", "label": "开始", "kind": "start"}, {"id": "c", "label": "待支付"}, {"id": "p", "label": "已支付"}, {"id": "x", "label": "已关闭"}, {"id": "r", "label": "已退款"}, {"id": "e", "label": "结束", "kind": "end"}], "edges": [{"from": "s", "to": "c", "label": "下单"}, {"from": "c", "to": "c", "label": "支付失败 [次数<3]"}, {"from": "c", "to": "p", "label": "支付成功"}, {"from": "c", "to": "x", "label": "30 分钟未付", "style": "dashed"}, {"from": "p", "to": "r", "label": "退款 [未发货]"}, {"from": "x", "to": "e"}, {"from": "r", "to": "e"}], "highlight": ["x", "r"]}
+```
+
+Deployment — a `flow` with nested `groups` for network / host / container boundaries; edge labels give protocol and port:
+
+```diagram
+{"type": "flow", "title": "网关和服务同机，数据库单独一台", "groups": [{"id": "vpc", "label": "VPC"}, {"id": "app", "label": "主机 app-1", "parent": "vpc"}, {"id": "dbh", "label": "主机 db-1", "parent": "vpc"}], "nodes": [{"id": "u", "label": "用户", "kind": "user"}, {"id": "gw", "label": "nginx\n:443", "group": "app"}, {"id": "api", "label": "api\n:8080", "group": "app"}, {"id": "db", "label": "PostgreSQL", "kind": "db", "group": "dbh"}], "edges": [{"from": "u", "to": "gw", "label": "HTTPS"}, {"from": "gw", "to": "api"}, {"from": "api", "to": "db", "label": "TCP 5432"}], "highlight": ["api"]}
+```
+
+Entity relationship (`"type": "er"`) — tables, keys and how they relate:
+
+```diagram
+{"type": "er", "title": "一个用户多张订单", "entities": [{"id": "user", "label": "users", "fields": [{"name": "id", "type": "bigint", "key": "pk"}, {"name": "email", "type": "text"}]}, {"id": "order", "label": "orders", "fields": [{"name": "id", "type": "bigint", "key": "pk"}, {"name": "user_id", "type": "bigint", "key": "fk"}, "status"]}], "relations": [{"from": "user", "to": "order", "cardinality": "1:N", "label": "下单"}], "highlight": ["order"]}
+```
+
+- `entities`: `{"id", "label"?, "fields"?}`; a field is a name string or `{"name", "type"?, "key"?: "pk" | "fk" | "pk,fk"}`. List only the fields the point needs (keys first); more than 20 are cut.
+- `relations`: `{"from", "to", "cardinality"?: "1:1" | "1:N" | "N:1" | "N:M", "label"?, "style"?: "dashed"}` (default `"1:N"`); drawn as crow's-foot ends. `from` equal to `to` is a self-reference (employee → manager).
+- `direction` defaults to `"LR"` here; `highlight` takes entity ids.
 
 Sequence (`"type": "sequence"`) — who calls whom, in order:
 

@@ -89,9 +89,30 @@ export function diagramText(spec: DiagramSpec): string {
     })
     return [spec.title ? `**${spec.title}**` : undefined, ...lines].filter(Boolean).join('\n')
   }
+  if (spec.type === 'er') {
+    const label = new Map(spec.entities.map(e => [e.id, e.label]))
+    const name = (id: string) => label.get(id) ?? id
+    const keyText = (k?: string) => (k ? `${k.toUpperCase().replace(',', ' ')} ` : '')
+    const entities = spec.entities.map(
+      e => `- ${spec.highlight.includes(e.id) ? `**${e.label}**` : e.label}${e.fields.length > 0 ? `：${e.fields.map(f => `${keyText(f.key)}${f.name}${f.type ? ` ${f.type}` : ''}`).join('，')}` : ''}`,
+    )
+    const relations = spec.relations.map(r => `- ${name(r.from)} ${r.fromCard}—${r.toCard} ${name(r.to)}${r.label ? `（${r.label}）` : ''}`)
+    return [spec.title ? `**${spec.title}**` : undefined, '实体：', ...entities, relations.length > 0 ? '关系：' : undefined, ...relations]
+      .filter(Boolean)
+      .join('\n')
+  }
   const label = new Map(spec.nodes.map(n => [n.id, flatLabel(n.label)]))
   const name = (id: string) => label.get(id) ?? id
-  const groups = spec.groups.map(g => `- ${g.label}：${spec.nodes.filter(n => n.group === g.id).map(n => flatLabel(n.label)).join('、')}`)
+  // 嵌套的分组按层缩进，子分组写在父分组下面。
+  const groupLine = (g: (typeof spec.groups)[number], depth: number): string[] => {
+    const members = spec.nodes.filter(n => n.group === g.id).map(n => flatLabel(n.label))
+    const children = spec.groups.filter(c => c.parent === g.id)
+    return [
+      `${'  '.repeat(depth)}- ${g.label}${members.length > 0 ? `：${members.join('、')}` : ''}`,
+      ...children.flatMap(c => groupLine(c, depth + 1)),
+    ]
+  }
+  const groups = spec.groups.filter(g => g.parent === undefined).flatMap(g => groupLine(g, 0))
   const edges = spec.edges.map(e => `- ${name(e.from)} → ${name(e.to)}${e.label ? `（${e.label}）` : ''}${e.dashed ? '（虚线）' : ''}`)
   const body = edges.length > 0 ? edges : spec.nodes.map(n => `- ${flatLabel(n.label)}`)
   return [
