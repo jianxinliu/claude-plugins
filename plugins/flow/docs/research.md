@@ -41,13 +41,21 @@
 | 事前验尸：假设已经失败，最可能是什么原因 | frame | Klein，HBR 2007-09 | 高 |
 | 只对 diff 里已覆盖的行做变异，每行一个，只看存活的；每个变更的变异数中位数从 820 降到 7 | mutate | Petrović 等，[Practical Mutation Testing at Scale](https://arxiv.org/abs/2102.11378)，IEEE TSE 2022 | 高 |
 
-## 调研时考虑过、这一版没做成命令的
+## 第二批（0.2.0）
 
-| 候选 | 做什么 | 出处 |
-|---|---|---|
-| adr | 架构决策记录：背景、决定、状态、后果，推翻时标「已取代」不删 | Nygard 2011 |
-| repro | 修 bug 先写复现测试，确认红再修 | 已并进 preflight / done |
-| checkpoint | 执行到约 10% 时自查目标是否还有歧义，过半后只记假设不再问 | arXiv 2605.07937 |
-| enforce | 把零例外的规则改成 hook / deny 规则，并造一次违规确认拦得住 | Claude Code Best practices |
-| plan | 多会话大任务的持续执行计划（进度、意外发现、决策记录） | OpenAI ExecPlans |
-| hold | 被反驳时对照新证据决定维持或改变 | 已并进 evidence 第 5 节 |
+| 命令 | 依据 | 出处 | 把握 |
+|---|---|---|---|
+| adr | 背景只陈述事实、决定写成「我们将……」、后果好坏都列；编号不复用，推翻时标「已取代」不删 | Nygard，[Documenting Architecture Decisions](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions)，2011-11-15 | 高 |
+| checkpoint | 目标类澄清约 10% 后失效，输入类约到 50%，过半后提问比不问更差 | [arXiv 2605.07937](https://arxiv.org/abs/2605.07937) | 高 |
+| checkpoint | 打断要算代价（混合主导原则） | Horvitz，CHI'99 | 高 |
+| enforce | 退出码 2 才拦截，其他退出码默认放行；`onFailure: "block"`（2.1.295 起）让出错、超时也拦；硬性拦截优先用权限系统；改 hooks 一般自动加载 | [Claude Code Hooks 文档](https://code.claude.com/docs/en/hooks)，2026-12-02 读 | 高 |
+| plan | 执行计划从开工维护到完工，必填进度、意外发现、决策记录、回顾 | [OpenAI ExecPlans](https://developers.openai.com/cookbook/articles/codex_exec_plans)（无日期） | 中 |
+| plan | 功能清单用 JSON、每项带 `passes`，只许改这个字段，模型更不容易误改 | Anthropic，[Effective harnesses for long-running agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)，2025-11-26 | 高 |
+| plan | 去掉规划这一步，干活的 agent 会把范围做小 | Anthropic，[Harness design for long-running application development](https://www.anthropic.com/engineering/harness-design-long-running-apps)，2026-03-24 | 中（子 agent 转述，未亲自核原文） |
+
+## 调研时考虑过、没做成独立命令的
+
+| 候选 | 去向 |
+|---|---|
+| repro（修 bug 先写复现测试） | 并进 preflight 的「定验收」和 done 第 4 项 |
+| hold（被反驳时对照新证据） | 并进 evidence 第 5 节 |
