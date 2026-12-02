@@ -469,3 +469,53 @@ test('回复里的 er 图画成 Svg', async ($, on) => {
   expect(String((await ui.find({ type: 'Svg' }))?.props.alt)).toContain('实体关系图')
   await ui.unmount()
 })
+
+// ---------- 看大图 ----------
+
+const VIEWER_PANE = {
+  plugin: 'lucid',
+  component: 'Pane',
+  requestId: 'lucid-viewer',
+  props: { title: '看大图', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+} as const
+
+test('看大图：点按钮打开侧边面板，面板里按面板宽度画同一张图，放大 / 缩小 / 适应宽度改变画的宽度', async ($, on) => {
+  engineDrawsText(on)
+  const opened: { id: string; title?: string }[] = []
+  on('ui.open', (_, e) => {
+    opened.push({ id: e.id, title: e.title })
+    return { value: { isPlaced: true } } as never
+  })
+  const msg = await $.ui.mount({ ...MSG, surface: 'desktop', viewport: { columns: 120, rows: 60 }, props: { text: fence(ARCH), isFirstOfReply: true } })
+  const inline = String((await msg.find({ type: 'Svg' }))?.props.source)
+  await msg.press({ key: 'view0' })
+  expect(opened).toEqual([{ id: 'lucid-viewer', title: '看大图：下单链路' }])
+  await msg.unmount()
+
+  const pane = await $.ui.mount({ ...VIEWER_PANE, surface: 'desktop' })
+  const svgWidth = async () => Number((await pane.find({ type: 'Svg' }))?.props.width)
+  const svg = await pane.find({ type: 'Svg' })
+  expect(String(svg?.props.source)).toBe(inline)
+  const fit = 100 * 8 - 16
+  expect(await svgWidth()).toBe(fit)
+  await pane.press({ key: 'in' })
+  expect(await svgWidth()).toBe(Math.round(fit * 1.5))
+  await pane.press({ key: 'in' })
+  await pane.press({ key: 'in' })
+  await pane.press({ key: 'in' })
+  // 最多放大到 4 倍
+  expect(await svgWidth()).toBe(fit * 4)
+  await pane.press({ key: 'fit' })
+  await pane.press({ key: 'out' })
+  expect(await svgWidth()).toBe(Math.round(fit / 1.5))
+  expect((await pane.find({ type: 'Text', text: /67%/ }))?.text).toContain('67%')
+  await pane.unmount()
+})
+
+test('看大图：还没选图时面板给出提示；终端里不画图', async ($, on) => {
+  engineDrawsText(on)
+  const desktop = await $.ui.mount({ ...VIEWER_PANE, surface: 'desktop' })
+  expect(await desktop.find({ type: 'Svg' })).toBeUndefined()
+  expect((await desktop.find({ type: 'Text', text: /看大图/ }))?.text).toContain('点「看大图」')
+  await desktop.unmount()
+})

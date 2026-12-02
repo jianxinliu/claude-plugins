@@ -140,7 +140,7 @@ test('桌面端：对比表画成 Svg，带放大和保存工具栏', async ($, 
   const ui = await $.ui.mount({ ...MSG, surface: 'desktop', props: { text: fence('compare', MQ), isFirstOfReply: true } })
   const svg = await ui.find({ type: 'Svg' })
   expect(String(svg?.props.alt)).toContain('推荐 Kafka')
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['zoom0', 'png0', 'svg0', 'src0'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['zoom0', 'view0', 'png0', 'svg0', 'src0'])
   // 「源码」展开格式化后的 JSON，再点收起
   expect(await ui.find({ type: 'Code' })).toBeUndefined()
   await ui.press({ key: 'src0' })

@@ -12,7 +12,7 @@ import { parseStepsSpec } from './steps'
 import { hasUnparsedText, isSyncEmpty, parseSync, SYNC_KINDS, SYNC_STYLE } from './sync'
 import { cacheKey, imageCells, supportsImages, terminalFigure } from './terminal'
 import type { TerminalEnv } from './terminal'
-import type { ExpandedIds } from '../types'
+import type { ExpandedIds, Viewer } from '../types'
 
 // 各代码块的写法在 skills/blocks/SKILL.md：模型要用时加载它，这里只负责画。
 
@@ -23,6 +23,16 @@ const PX_PER_COLUMN = 8
 const INLINE_SHARE = 0.8
 const expanded = atom({ plugin: 'lucid', key: 'expanded' } as const, [] as ExpandedIds, {
   shape: 'expanded-1',
+})
+
+// 「看大图」：在侧边面板里放大看一张图。插件没有全屏弹层，侧栏是 app 里能给图最大地方的位置，
+// 面板可以拖宽，图再按倍数放大，超出面板宽度时横向滚动。
+const VIEWER_PANE = 'lucid-viewer'
+const VIEWER_STEP = 1.5
+const VIEWER_MIN = 0.5
+const VIEWER_MAX = 4
+const viewer = atom({ plugin: 'lucid', key: 'viewer' } as const, { svg: '', alt: '', title: '', scale: 1 } as Viewer, {
+  shape: 'viewer-1',
 })
 
 type Block = Extract<Segment, { kind: 'block' }>
@@ -77,6 +87,12 @@ export const register: Register = on => {
       update($, expanded, list =>
         list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-MAX_EXPANDED),
       )
+
+    const openViewer = async (svg: string, alt: string, title: string | undefined) => {
+      await update($, viewer, () => ({ svg, alt, title: title ?? '', scale: 1 }))
+      const r = await $.ui.open({ id: VIEWER_PANE, title: title ? `看大图：${title}` : '看大图' })
+      if (!r.isPlaced) $.ui.toast(`打不开看图面板：${r.reason}`)
+    }
 
     const save = async (svg: string, format: SaveFormat, title: string | undefined) => {
       try {
@@ -208,6 +224,7 @@ export const register: Register = on => {
           {canSave && (
             <Box position="absolute" top={0} right={0} flexDirection="row" gap={1} display="none" hover={{ display: 'flex' }}>
               <Button key={`zoom${i}`} dimColor label={isZoomed ? '还原' : '放大'} onPress={() => toggle(zoomId)} />
+              <Button key={`view${i}`} dimColor label="看大图" onPress={() => openViewer(svg, figure.alt, title)} />
               <Button key={`png${i}`} dimColor label="保存 PNG" onPress={() => save(svg, 'png', title)} />
               <Button key={`svg${i}`} dimColor label="保存 SVG" onPress={() => save(svg, 'svg', title)} />
               <Button key={`src${i}`} dimColor label={isSourceOpen ? '收起源码' : '源码'} onPress={() => toggle(srcId)} />
@@ -461,5 +478,42 @@ export const register: Register = on => {
     // 整条回复只有一个被省略的空同步块：交回引擎原样画，免得这条回复在对话里完全看不见。
     if (children.length === 0) return next(e)
     return <Box flexDirection="column">{children}</Box>
+  })
+
+  on('ui.render', { component: 'Pane', requestId: VIEWER_PANE }, async ($, e) => {
+    const table = $.ui.resolve(e)
+    const { Box, Button, Text } = table
+    // 终端的元素表里也有 Svg 但不绘制，按 surface 判断（见项目 CLAUDE.md）。
+    const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
+    const v = await read($, viewer)
+    if (v.svg === '' || Svg === undefined) {
+      return (
+        <Box paddingTop={1}>
+          <Text dimColor>{v.svg === '' ? '在回复里的图上点「看大图」，图会显示在这里。' : '终端里画不了图，请在桌面端查看。'}</Text>
+        </Box>
+      )
+    }
+    const natural = svgSize(v.svg)
+    // 面板正文宽度按一列约 8 像素估算，留出边距；倍数相对「铺满面板宽度」。
+    const fitWidth = Math.max(200, e.props.bodyColumns * PX_PER_COLUMN - 16)
+    const width = Math.round(fitWidth * v.scale)
+    const height = Math.round((natural.height * width) / natural.width)
+    const setScale = (next: number) =>
+      update($, viewer, cur => ({ ...cur, scale: Math.min(VIEWER_MAX, Math.max(VIEWER_MIN, next)) }))
+    return (
+      <Box flexDirection="column" width="100%">
+        <Box flexDirection="row" gap={1} alignItems="center">
+          <Button key="out" dimColor label="缩小" onPress={() => setScale(v.scale / VIEWER_STEP)} />
+          <Button key="fit" dimColor label="适应宽度" onPress={() => setScale(1)} />
+          <Button key="in" dimColor label="放大" onPress={() => setScale(v.scale * VIEWER_STEP)} />
+          <Text dimColor>{Math.round(v.scale * 100)}%</Text>
+        </Box>
+        <Box flexDirection="column" width="100%" overflowX="scroll" marginTop={1}>
+          <Box width={width} flexDirection="column">
+            <Svg source={v.svg} alt={v.alt} width={width} height={height} isInteractive />
+          </Box>
+        </Box>
+      </Box>
+    )
   })
 }
