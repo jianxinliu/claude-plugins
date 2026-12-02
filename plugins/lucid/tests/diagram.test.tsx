@@ -481,23 +481,29 @@ const VIEWER_PANE = {
 
 test('看大图：点按钮打开侧边面板，面板里按面板宽度画同一张图，放大 / 缩小 / 适应宽度改变画的宽度', async ($, on) => {
   engineDrawsText(on)
-  const opened: { id: string; title?: string }[] = []
+  const opened: { id: string; title?: string; columns?: number }[] = []
   on('ui.open', (_, e) => {
-    opened.push({ id: e.id, title: e.title })
+    opened.push({ id: e.id, title: e.title, columns: e.columns })
     return { value: { isPlaced: true } } as never
   })
   const msg = await $.ui.mount({ ...MSG, surface: 'desktop', viewport: { columns: 120, rows: 60 }, props: { text: fence(ARCH), isFirstOfReply: true } })
   const inline = String((await msg.find({ type: 'Svg' }))?.props.source)
   await msg.press({ key: 'view0' })
-  expect(opened).toEqual([{ id: 'lucid-viewer', title: '看大图：下单链路' }])
+  expect(opened).toEqual([{ id: 'lucid-viewer', title: '看大图：下单链路', columns: 400 }])
   await msg.unmount()
 
   const pane = await $.ui.mount({ ...VIEWER_PANE, surface: 'desktop' })
   const svgWidth = async () => Number((await pane.find({ type: 'Svg' }))?.props.width)
+  // 默认「适应宽度」：不给 Svg 传宽高，只把 SVG 声明的尺寸放大，viewBox 和内容不变，交给面板按宽度收
   const svg = await pane.find({ type: 'Svg' })
-  expect(String(svg?.props.source)).toBe(inline)
+  expect(svg?.props.width).toBeUndefined()
+  expect(svg?.props.height).toBeUndefined()
+  const source = String(svg?.props.source)
+  expect(source).toMatch(/^<svg [^>]*width="4000"/)
+  expect(source.replace(/<svg\b[^>]*>/, '')).toBe(inline.replace(/<svg\b[^>]*>/, ''))
+  expect(/viewBox="[^"]+"/.exec(source)?.[0]).toBe(/viewBox="[^"]+"/.exec(inline)?.[0])
+  expect((await pane.find({ type: 'Text', text: /适应宽度/ }))?.text).toBe('适应宽度')
   const fit = 100 * 8 - 16
-  expect(await svgWidth()).toBe(fit)
   await pane.press({ key: 'in' })
   expect(await svgWidth()).toBe(Math.round(fit * 1.5))
   await pane.press({ key: 'in' })

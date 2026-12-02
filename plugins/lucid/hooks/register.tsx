@@ -31,6 +31,18 @@ const VIEWER_PANE = 'lucid-viewer'
 const VIEWER_STEP = 1.5
 const VIEWER_MIN = 0.5
 const VIEWER_MAX = 4
+// 「适应宽度」时把 SVG 自身的宽高放大到这个宽度（viewBox 不变，只是声明的尺寸），不给 Svg 传宽高：
+// 引擎按「标记自身的宽度、最多到面板宽」来画，正好铺满面板，不靠按列数估算的像素宽。
+const VIEWER_FIT_WIDTH = 4000
+// 请求的面板宽度（列）：终端里最多给到 45%；桌面端是否采纳没有文档，按请求处理。
+const VIEWER_COLUMNS = 400
+
+// 只改根元素上声明的 width / height，供「适应宽度」使用。
+function withDeclaredWidth(svg: string, width: number): string {
+  const { width: w, height: h } = svgSize(svg)
+  const height = Math.round((h * width) / w)
+  return svg.replace(/<svg\b[^>]*>/, tag => tag.replace(/\swidth="[^"]*"/, ` width="${width}"`).replace(/\sheight="[^"]*"/, ` height="${height}"`))
+}
 const viewer = atom({ plugin: 'lucid', key: 'viewer' } as const, { svg: '', alt: '', title: '', scale: 1 } as Viewer, {
   shape: 'viewer-1',
 })
@@ -90,7 +102,7 @@ export const register: Register = on => {
 
     const openViewer = async (svg: string, alt: string, title: string | undefined) => {
       await update($, viewer, () => ({ svg, alt, title: title ?? '', scale: 1 }))
-      const r = await $.ui.open({ id: VIEWER_PANE, title: title ? `看大图：${title}` : '看大图' })
+      const r = await $.ui.open({ id: VIEWER_PANE, title: title ? `看大图：${title}` : '看大图', columns: VIEWER_COLUMNS })
       if (!r.isPlaced) $.ui.toast(`打不开看图面板：${r.reason}`)
     }
 
@@ -494,7 +506,8 @@ export const register: Register = on => {
       )
     }
     const natural = svgSize(v.svg)
-    // 面板正文宽度按一列约 8 像素估算，留出边距；倍数相对「铺满面板宽度」。
+    const isFit = v.scale === 1
+    // 放大、缩小时要给出像素宽：面板正文宽度按一列约 8 像素估算，倍数相对它。
     const fitWidth = Math.max(200, e.props.bodyColumns * PX_PER_COLUMN - 16)
     const width = Math.round(fitWidth * v.scale)
     const height = Math.round((natural.height * width) / natural.width)
@@ -506,13 +519,19 @@ export const register: Register = on => {
           <Button key="out" dimColor label="缩小" onPress={() => setScale(v.scale / VIEWER_STEP)} />
           <Button key="fit" dimColor label="适应宽度" onPress={() => setScale(1)} />
           <Button key="in" dimColor label="放大" onPress={() => setScale(v.scale * VIEWER_STEP)} />
-          <Text dimColor>{Math.round(v.scale * 100)}%</Text>
+          <Text dimColor>{isFit ? '适应宽度' : `${Math.round(v.scale * 100)}%`}</Text>
         </Box>
-        <Box flexDirection="column" width="100%" overflowX="scroll" marginTop={1}>
-          <Box width={width} flexDirection="column">
-            <Svg source={v.svg} alt={v.alt} width={width} height={height} isInteractive />
+        {isFit ? (
+          <Box flexDirection="column" width="100%" marginTop={1}>
+            <Svg source={withDeclaredWidth(v.svg, VIEWER_FIT_WIDTH)} alt={v.alt} />
           </Box>
-        </Box>
+        ) : (
+          <Box flexDirection="column" width="100%" overflowX="scroll" marginTop={1}>
+            <Box width={width} flexDirection="column">
+              <Svg source={v.svg} alt={v.alt} width={width} height={height} isInteractive />
+            </Box>
+          </Box>
+        )}
       </Box>
     )
   })
