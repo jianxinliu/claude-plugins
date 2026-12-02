@@ -34,6 +34,15 @@
 
 是否提交进仓库由各项目决定，命令写完会问。
 
+## 自带脚本和测试
+
+`/flow:dream` 带两个脚本，放在 `skills/dream/scripts/`：
+
+- `scan_signals.py`：从本机会话记录里找纠正信号，分三类（用户原话、别的会话转来的、助手自我更正），只输出截断后的片段，形似密钥的串换成 `<略>`
+- `check_preserved.py`：整理规则后，核对旧文件里的命令、路径还在不在新文件或教训档案里
+
+测试：`python3 -B -I -m unittest discover -s plugins/flow/tests`
+
 ## 设计依据
 
 调研结论和出处见 [docs/research.md](docs/research.md)。
